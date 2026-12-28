@@ -1,8 +1,6 @@
 pub mod desktop_engine;
 pub mod installer;
 pub mod shortcut_arrow;
-pub mod sys_metrics;
-pub mod taskbar_engine;
 pub mod tray;
 
 use std::ffi::OsStr;
@@ -12,16 +10,17 @@ use std::sync::{Arc, Mutex};
 
 use winreg::enums::*;
 use winreg::RegKey;
-use windows_sys::Win32::Foundation::{HWND, RECT};
+use windows_sys::Win32::Foundation::{CloseHandle, HWND, RECT};
 use windows_sys::Win32::Graphics::Gdi::{
     GetMonitorInfoW, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTOPRIMARY,
 };
+use windows_sys::Win32::System::Threading::{GetExitCodeProcess, WaitForSingleObject};
 use windows_sys::Win32::UI::HiDpi::{
     SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
 };
-use windows_sys::Win32::UI::Shell::ShellExecuteW;
+use windows_sys::Win32::UI::Shell::{ShellExecuteExW, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    GetClassNameW, GetForegroundWindow, GetSystemMetrics, GetWindowRect, IsWindowVisible,
+    GetClassNameW, GetForegroundWindow, GetSystemMetrics, GetWindowRect, IsWindowVisible, IsZoomed,
     SystemParametersInfoW, SM_CXSCREEN, SM_CXVIRTUALSCREEN, SM_CYSCREEN, SM_CYVIRTUALSCREEN,
     SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SPIF_SENDCHANGE, SPIF_UPDATEINIFILE,
     SPI_SETDESKWALLPAPER, SW_HIDE, SW_SHOWNORMAL,
@@ -46,7 +45,6 @@ pub fn backup_original_wallpaper_if_needed(cache_dir: &Path) {
         return;
     }
     if let Some(cur) = get_current_windows_wallpaper_path() {
-        // Avoid backing up our own generated cache wallpaper
         let cur_str = cur.to_string_lossy().to_string();
         if !cur_str.to_lowercase().contains("active_wallpaper.png") {
             let _ = std::fs::create_dir_all(cache_dir);
@@ -55,7 +53,6 @@ pub fn backup_original_wallpaper_if_needed(cache_dir: &Path) {
     }
 }
 
-/// Restore the backed-up original Windows wallpaper if present.
 pub fn restore_original_windows_wallpaper(cache_dir: &Path) {
     let backup_file = cache_dir.join("original_wallpaper.txt");
     if let Ok(orig) = std::fs::read_to_string(&backup_file) {
@@ -84,14 +81,11 @@ pub fn get_primary_screen_size() -> (u32, u32) {
     }
 }
 
-/// Set native static Windows wallpaper via SystemParametersInfoW.
 pub fn set_native_windows_wallpaper(image_path: &Path) -> Result<(), String> {
     let abs = std::fs::canonicalize(image_path).unwrap_or_else(|_| image_path.to_path_buf());
-    // Strip extended path prefix \\?\ because SystemParametersInfoW dislikes it on some builds
     let clean = abs.to_string_lossy().replace(r"\\?\", "");
     let wide = to_wide(&clean);
 
-    // Ensure Fill style in registry
     if let Ok(hkcu) = RegKey::predef(HKEY_CURRENT_USER).open_subkey_with_flags(
         r"Control Panel\Desktop",
         KEY_SET_VALUE,
@@ -115,7 +109,6 @@ pub fn set_native_windows_wallpaper(image_path: &Path) -> Result<(), String> {
     }
 }
 
-/// Read the current Windows wallpaper path from registry (or TranscodedWallpaper fallback).
 pub fn get_current_windows_wallpaper_path() -> Option<PathBuf> {
     if let Ok(hkcu) = RegKey::predef(HKEY_CURRENT_USER).open_subkey(r"Control Panel\Desktop") {
         if let Ok(val) = hkcu.get_value::<String, _>("WallPaper") {
@@ -138,8 +131,9 @@ pub fn get_current_windows_wallpaper_path() -> Option<PathBuf> {
     None
 }
 
-/// Check if a non-desktop foreground window covers the entire monitor (e.g., fullscreen game/video).
-pub fn is_fullscreen_app_active() -> bool {
+/// Detect whether the Desktop is completely covered by a maximized or fullscreen foreground window
+/// so live video/GIF wallpaper automatically pauses and drops to 0% CPU while working!
+pub fn is_desktop_occluded() -> bool {
     unsafe {
         let fg: HWND = GetForegroundWindow();
         if fg.is_null() || IsWindowVisible(fg) == 0 {
@@ -158,6 +152,11 @@ pub fn is_fullscreen_app_active() -> bool {
             }
         }
 
+        // If foreground app is maximized, desktop is hidden behind it!
+        if IsZoomed(fg) != 0 {
+            return true;
+        }
+
         let mut win_rect: RECT = std::mem::zeroed();
         if GetWindowRect(fg, &mut win_rect) == 0 {
             return false;
@@ -170,14 +169,16 @@ pub fn is_fullscreen_app_active() -> bool {
             return false;
         }
 
-        win_rect.left <= mi.rcMonitor.left
-            && win_rect.top <= mi.rcMonitor.top
-            && win_rect.right >= mi.rcMonitor.right
-            && win_rect.bottom >= mi.rcMonitor.bottom
+        let mon_w = (mi.rcWork.right - mi.rcWork.left).max(1);
+        let mon_h = (mi.rcWork.bottom - mi.rcWork.top).max(1);
+        let win_w = (win_rect.right - win_rect.left).max(0);
+        let win_h = (win_rect.bottom - win_rect.top).max(0);
+
+        // Fullscreen or >= 94% work-area coverage
+        (win_w as f32 >= mon_w as f32 * 0.94) && (win_h as f32 >= mon_h as f32 * 0.94)
     }
 }
 
-/// Check if current process can write HKLM\SOFTWARE\...\Shell Icons (i.e. elevated).
 pub fn is_elevated() -> bool {
     RegKey::predef(HKEY_LOCAL_MACHINE)
         .open_subkey_with_flags(
@@ -187,32 +188,41 @@ pub fn is_elevated() -> bool {
         .is_ok()
 }
 
-/// Launch the current executable with Administrator privileges (UAC prompt) for elevated tasks.
-pub fn run_elevated_self(args: &str, hidden: bool) -> Result<(), String> {
+/// Launch self elevated via UAC and wait cleanly until completion (up to 15s).
+pub fn run_elevated_self_and_wait(args: &str, hidden: bool) -> Result<(), String> {
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
     let verb = to_wide("runas");
     let file = to_wide(&exe.to_string_lossy());
     let params = to_wide(args);
-    let show = if hidden { SW_HIDE } else { SW_SHOWNORMAL };
 
-    let res = unsafe {
-        ShellExecuteW(
-            std::ptr::null_mut(),
-            verb.as_ptr(),
-            file.as_ptr(),
-            params.as_ptr(),
-            std::ptr::null(),
-            show,
-        )
-    };
-    if (res as isize) <= 32 {
-        Err("Người dùng đã hủy quyền Quản trị viên (UAC) hoặc không thể khởi chạy.".to_string())
-    } else {
-        Ok(())
+    unsafe {
+        let mut sei: SHELLEXECUTEINFOW = std::mem::zeroed();
+        sei.cbSize = std::mem::size_of::<SHELLEXECUTEINFOW>() as u32;
+        sei.fMask = SEE_MASK_NOCLOSEPROCESS;
+        sei.lpVerb = verb.as_ptr();
+        sei.lpFile = file.as_ptr();
+        sei.lpParameters = params.as_ptr();
+        sei.nShow = if hidden { SW_HIDE } else { SW_SHOWNORMAL };
+
+        if ShellExecuteExW(&mut sei) == 0 {
+            return Err(
+                "Bạn đã hủy yêu cầu quyền Quản trị viên (UAC) hoặc không thể khởi chạy.".to_string(),
+            );
+        }
+
+        if !sei.hProcess.is_null() {
+            WaitForSingleObject(sei.hProcess, 15_000);
+            let mut exit_code: u32 = 0;
+            GetExitCodeProcess(sei.hProcess, &mut exit_code);
+            CloseHandle(sei.hProcess);
+            if exit_code != 0 {
+                return Err(format!("Tác vụ quyền Quản trị viên báo lỗi (mã {}).", exit_code));
+            }
+        }
     }
+    Ok(())
 }
 
-/// Configure whether Win11 Theme Studio starts automatically at Windows logon.
 pub fn set_start_with_windows(enable: bool, exe_path: Option<&Path>) -> Result<(), String> {
     let run_key = RegKey::predef(HKEY_CURRENT_USER)
         .open_subkey_with_flags(
@@ -246,10 +256,9 @@ pub fn is_start_with_windows() -> bool {
     false
 }
 
-/// Unified runtime controller coordinating the Desktop Engine and Taskbar Engine.
+/// Focused, lightweight Desktop Wallpaper + Icon Frame + Shortcut Arrow runtime.
 pub struct ThemeRuntime {
     desktop: Mutex<desktop_engine::DesktopEngine>,
-    taskbar: Mutex<taskbar_engine::TaskbarEngine>,
     cache_dir: PathBuf,
     icons_dir: PathBuf,
     paused: Arc<std::sync::atomic::AtomicBool>,
@@ -265,7 +274,6 @@ impl ThemeRuntime {
                 cache_dir.clone(),
                 paused.clone(),
             )),
-            taskbar: Mutex::new(taskbar_engine::TaskbarEngine::new(paused.clone())),
             cache_dir,
             icons_dir,
             paused,
@@ -280,13 +288,20 @@ impl ThemeRuntime {
     ) -> Result<String, String> {
         let mut notes: Vec<String> = Vec::new();
 
-        // 1. Desktop Wallpaper + Icon Frames
+        // If shortcut arrow needs applying, do it FIRST (since Explorer restarts) then attach Desktop layer!
+        if apply_shortcut_arrow_now {
+            match shortcut_arrow::apply_shortcut_arrow(&theme.shortcut_arrow, &self.icons_dir) {
+                Ok(msg) => notes.push(msg),
+                Err(e) => notes.push(format!("Mũi tên Shortcut: {}", e)),
+            }
+        }
+
         if let Ok(mut desk) = self.desktop.lock() {
             match desk.apply(
                 &theme.wallpaper,
                 &theme.icon_frame,
                 settings.ffmpeg_path.as_deref(),
-                settings.pause_video_on_fullscreen,
+                settings.pause_video_on_maximized,
             ) {
                 Ok(msg) => {
                     if !msg.is_empty() {
@@ -297,32 +312,8 @@ impl ThemeRuntime {
             }
         }
 
-        // 2. Taskbar
-        if let Ok(mut tb) = self.taskbar.lock() {
-            match tb.apply(
-                &theme.taskbar,
-                settings.ffmpeg_path.as_deref(),
-                settings.pause_video_on_fullscreen,
-            ) {
-                Ok(msg) => {
-                    if !msg.is_empty() {
-                        notes.push(msg);
-                    }
-                }
-                Err(e) => notes.push(format!("Cảnh báo Taskbar: {}", e)),
-            }
-        }
-
-        // 3. Shortcut arrow (optional, requires UAC when modifying HKLM)
-        if apply_shortcut_arrow_now {
-            match shortcut_arrow::apply_shortcut_arrow(&theme.shortcut_arrow, &self.icons_dir) {
-                Ok(msg) => notes.push(msg),
-                Err(e) => notes.push(format!("Mũi tên Shortcut: {}", e)),
-            }
-        }
-
         if notes.is_empty() {
-            Ok(format!("Đã áp dụng theme \"{}\"", theme.name))
+            Ok(format!("Đã áp dụng \"{}\"", theme.name))
         } else {
             Ok(format!("Đã áp dụng \"{}\" ({})", theme.name, notes.join(" | ")))
         }
@@ -343,9 +334,6 @@ impl ThemeRuntime {
         if let Ok(mut desk) = self.desktop.lock() {
             desk.stop();
         }
-        if let Ok(mut tb) = self.taskbar.lock() {
-            tb.stop_and_restore();
-        }
         restore_original_windows_wallpaper(&self.cache_dir);
         if include_shortcut_arrow {
             let _ = shortcut_arrow::restore_default_shortcut_arrow();
@@ -356,9 +344,6 @@ impl ThemeRuntime {
     pub fn shutdown(&self) {
         if let Ok(mut desk) = self.desktop.lock() {
             desk.stop();
-        }
-        if let Ok(mut tb) = self.taskbar.lock() {
-            tb.stop_and_restore();
         }
     }
 }

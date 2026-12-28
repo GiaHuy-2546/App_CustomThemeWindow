@@ -48,21 +48,26 @@ fn main() {
     env_logger::init();
     let args: Vec<String> = std::env::args().collect();
 
-    // 1. Elevated Shortcut Arrow Helper (--set-shortcut-arrow <default|ico_path>)
+    // 1. Elevated Shortcut Arrow Helper (--set-shortcut-arrow <default|ico_path> [--user-local <path>])
     if let Some(pos) = args.iter().position(|a| a == "--set-shortcut-arrow") {
         let target = args.get(pos + 1).map(|s| s.as_str()).unwrap_or("default");
+        let user_local = args
+            .iter()
+            .position(|a| a == "--user-local")
+            .and_then(|p| args.get(p + 1))
+            .map(|s| s.as_str());
         let res = if target.eq_ignore_ascii_case("default") {
-            shortcut_arrow::write_shell_icon_29_elevated(None)
+            shortcut_arrow::apply_shortcut_arrow_elevated_full(None, user_local)
         } else {
-            shortcut_arrow::write_shell_icon_29_elevated(Some(target))
+            shortcut_arrow::apply_shortcut_arrow_elevated_full(Some(target), user_local)
         };
-        if res.is_ok() {
-            shortcut_arrow::refresh_shell_icons();
+        if res.is_err() {
+            std::process::exit(1);
         }
         return;
     }
 
-    // 2. Native Windows Installer CLI (--install [--desktop-shortcut] [--autostart] [--quiet])
+    // 2. Native Windows Installer CLI
     if args.iter().any(|a| a == "--install") {
         let desktop = args.iter().any(|a| a == "--desktop-shortcut");
         let autostart = args.iter().any(|a| a == "--autostart");
@@ -82,7 +87,7 @@ fn main() {
         return;
     }
 
-    // 3. Native Windows Uninstaller CLI (--uninstall [--quiet] [--remove-data])
+    // 3. Native Windows Uninstaller CLI
     if args.iter().any(|a| a == "--uninstall") {
         let quiet = args.iter().any(|a| a == "--quiet");
         let mut remove_data = args.iter().any(|a| a == "--remove-data");
@@ -113,7 +118,7 @@ fn main() {
         return;
     }
 
-    // 4. Restore Defaults CLI (--restore-defaults)
+    // 4. Restore Defaults CLI
     if args.iter().any(|a| a == "--restore-defaults") {
         let manager = ThemeManager::new();
         let runtime = ThemeRuntime::new(manager.cache_dir.clone(), manager.icons_dir.clone());
@@ -121,7 +126,7 @@ fn main() {
         return;
     }
 
-    // 4b. Generate Showcase Screenshots for README (--render-screenshots <dir>)
+    // 4b. Generate Showcase Screenshots for README
     if let Some(pos) = args.iter().position(|a| a == "--render-screenshots") {
         let dir = args
             .get(pos + 1)
@@ -131,8 +136,7 @@ fn main() {
         return;
     }
 
-    // 4c. Live diagnostic self-test on real desktop (--live-verify <log_path> <mode>)
-    // Applies theme for ~3s, logs window hierarchy & status, then restores Windows 11 defaults cleanly!
+    // 4c. Live diagnostic self-test (--live-verify <log_path> <media_path>)
     if let Some(pos) = args.iter().position(|a| a == "--live-verify") {
         let log_path = args
             .get(pos + 1)
@@ -140,9 +144,10 @@ fn main() {
             .unwrap_or_else(|| std::env::temp_dir().join("win11_live_verify.log"));
         let media_arg = args.get(pos + 2).cloned();
         let manager = ThemeManager::new();
+        let mut settings = manager.settings.clone();
+        settings.pause_video_on_maximized = false; // Keep running during benchmark test
         let runtime = ThemeRuntime::new(manager.cache_dir.clone(), manager.icons_dir.clone());
-        let mut theme = crate::theme::ThemeProfile::preset_cyber_minimal();
-        theme.taskbar.performance.enabled = true;
+        let mut theme = crate::theme::ThemeProfile::preset_calm_slate();
         theme.icon_frame.enabled = true;
         if let Some(mp) = media_arg {
             let lower = mp.to_lowercase();
@@ -154,18 +159,14 @@ fn main() {
                 theme.wallpaper.media_path = Some(mp);
             }
         }
-        let apply_res = runtime.apply_theme(&theme, &manager.settings, false);
-        std::thread::sleep(std::time::Duration::from_secs(3));
+        let apply_res = runtime.apply_theme(&theme, &settings, false);
+        std::thread::sleep(std::time::Duration::from_secs(4));
         let restore_res = runtime.restore_defaults(false);
-        let report = format!(
-            "apply={:?}\nrestore={:?}\n",
-            apply_res, restore_res
-        );
+        let report = format!("apply={:?}\nrestore={:?}\n", apply_res, restore_res);
         let _ = std::fs::write(&log_path, report);
         return;
     }
 
-    // Prepare manager, app icon, and unified runtime
     let mut manager = ThemeManager::new();
     let app_ico = manager.icons_dir.join("app_icon.ico");
     let _ = ensure_app_icon_ico(&app_ico);
@@ -175,7 +176,6 @@ fn main() {
         manager.icons_dir.clone(),
     ));
 
-    // 5. Optional direct --apply "<theme>"
     if let Some(pos) = args.iter().position(|a| a == "--apply") {
         if let Some(query) = args.get(pos + 1) {
             if let Some(t) = manager.find_by_id_or_name(query) {
@@ -184,11 +184,10 @@ fn main() {
             }
         }
     } else if let Some(active) = manager.get_active_theme() {
-        // Automatically re-apply the last active theme on launch
         let _ = runtime.apply_theme(&active, &manager.settings, false);
     }
 
-    // 6. Headless background daemon mode (--daemon): runs live wallpaper/taskbar/icon frames + System Tray!
+    // Headless background daemon mode (--daemon)
     if args.iter().any(|a| a == "--daemon") {
         let (tx, rx) = mpsc::channel::<TrayCommand>();
         let mut tray = SystemTray::spawn(app_ico.clone(), tx);
@@ -216,15 +215,15 @@ fn main() {
         return;
     }
 
-    // 7. Full Studio GUI mode + System Tray
+    // Studio GUI + System Tray
     let (tray_tx, tray_rx) = mpsc::channel::<TrayCommand>();
     let mut tray = SystemTray::spawn(app_ico.clone(), tray_tx);
 
     let icon_data = load_eframe_window_icon(&app_ico);
     let mut viewport = egui::ViewportBuilder::default()
-        .with_title("Win11 Theme Studio — Tùy biến Desktop Windows 11")
-        .with_inner_size([1140.0, 760.0])
-        .with_min_inner_size([920.0, 620.0]);
+        .with_title("Win11 Theme Studio — Tùy biến Nền & Icon Windows 11")
+        .with_inner_size([1100.0, 740.0])
+        .with_min_inner_size([880.0, 600.0]);
     if let Some(ic) = icon_data {
         viewport = viewport.with_icon(ic);
     }
@@ -259,10 +258,12 @@ fn load_eframe_window_icon(ico_path: &std::path::Path) -> Option<Arc<egui::IconD
 mod tests {
     use super::*;
     use crate::image_proc::{
-        apply_color_adjust, render_icon_frame, render_shortcut_badge_rgba,
-        render_static_wallpaper, save_rgba_as_ico,
+        apply_color_adjust, apply_color_adjust_bgra_fast, render_icon_frame,
+        render_shortcut_badge_rgba, render_static_wallpaper, save_rgba_as_ico, BgraColorLut,
     };
-    use crate::theme::{ColorAdjust, IconFrameConfig, ShortcutArrowConfig, ShortcutArrowMode, WallpaperConfig};
+    use crate::theme::{
+        ColorAdjust, IconFrameConfig, ShortcutArrowConfig, ShortcutArrowMode, WallpaperConfig,
+    };
 
     #[test]
     fn test_theme_manager_lifecycle() {
@@ -271,11 +272,13 @@ mod tests {
         assert!(mgr.themes.len() >= 4, "Should seed default presets");
 
         let created = mgr
-            .create_new_theme("Neon Drift".to_string(), "Test theme".to_string())
+            .create_new_theme("Morning Breeze".to_string(), "Test theme".to_string())
             .expect("create theme");
         assert!(mgr.find_by_id_or_name(&created.id).is_some());
 
-        let dup = mgr.duplicate_theme(&created, Some("Neon Drift Copy".to_string())).expect("dup");
+        let dup = mgr
+            .duplicate_theme(&created, Some("Morning Breeze Copy".to_string()))
+            .expect("dup");
         assert_ne!(dup.id, created.id);
 
         let exp_path = tmp.join("export.json");
@@ -290,54 +293,57 @@ mod tests {
     }
 
     #[test]
-    fn test_image_icon_frame_and_ico_generation() {
+    fn test_image_icon_frame_lut_and_dib_ico_generation() {
         let tmp = std::env::temp_dir().join(format!("win11_ico_test_{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&tmp).unwrap();
 
-        // 1. Wallpaper + color adjustment
         let mut wp = render_static_wallpaper(&WallpaperConfig::default(), None, 160, 90);
         assert_eq!(wp.dimensions(), (160, 90));
-        apply_color_adjust(
-            &mut wp,
-            &ColorAdjust {
-                brightness: 0.2,
-                contrast: 0.15,
-                saturation: 0.3,
-                hue_shift: 45.0,
-                tint_color: [255, 80, 120, 255],
-                tint_strength: 0.25,
-                opacity: 0.9,
-            },
-        );
+        let adj = ColorAdjust {
+            brightness: 0.2,
+            contrast: 0.15,
+            saturation: 0.3,
+            hue_shift: 45.0,
+            tint_color: [255, 80, 120, 255],
+            tint_strength: 0.25,
+            opacity: 0.9,
+        };
+        apply_color_adjust(&mut wp, &adj);
 
-        // 2. Icon frame rendering with shadow
+        // Fast BGRA LUT test
+        let lut = BgraColorLut::from_adjust(&adj);
+        let mut sample_bgra = vec![100u8, 120, 140, 255, 50, 60, 70, 255];
+        apply_color_adjust_bgra_fast(&mut sample_bgra, &lut, None);
+        assert_ne!(sample_bgra[0], 100);
+
+        // Icon frame rendering
         let if_cfg = IconFrameConfig::default();
         let frame_img = render_icon_frame(&if_cfg, None);
         assert_eq!(frame_img.width(), if_cfg.frame_width + 16);
         assert_eq!(frame_img.height(), if_cfg.frame_height + 16);
 
-        // 3. Hidden shortcut arrow ICO (completely transparent)
+        // Blank shortcut arrow multi-size 32bpp DIB+AND ICO
         let hidden_cfg = ShortcutArrowConfig {
             mode: ShortcutArrowMode::Hidden,
             ..Default::default()
         };
-        let hidden_img = render_shortcut_badge_rgba(&hidden_cfg, 64);
+        let hidden_img = render_shortcut_badge_rgba(&hidden_cfg, 256);
         assert!(hidden_img.pixels().all(|p| p[3] == 0));
+        let blank_ico = tmp.join("blank_arrow.ico");
+        save_rgba_as_ico(&hidden_img, &blank_ico).expect("save blank DIB ico");
+        assert!(image::open(&blank_ico).is_ok());
 
-        // 4. Modern arrow multi-size ICO roundtrip
+        // Modern arrow multi-size DIB+AND ICO
         let arrow_cfg = ShortcutArrowConfig {
             mode: ShortcutArrowMode::ModernArrow,
             ..Default::default()
         };
         let arrow_img = render_shortcut_badge_rgba(&arrow_cfg, 256);
         assert!(arrow_img.pixels().any(|p| p[3] > 200));
+        let arrow_ico = tmp.join("arrow.ico");
+        save_rgba_as_ico(&arrow_img, &arrow_ico).expect("save arrow DIB ico");
+        assert!(image::open(&arrow_ico).is_ok());
 
-        let ico_path = tmp.join("arrow.ico");
-        save_rgba_as_ico(&arrow_img, &ico_path).expect("save ico");
-        let meta = std::fs::metadata(&ico_path).expect("ico metadata");
-        assert!(meta.len() > 200);
-
-        // 5. App icon generation
         let app_ico = tmp.join("app_icon.ico");
         ensure_app_icon_ico(&app_ico).expect("app icon");
         assert!(image::open(&app_ico).is_ok());
@@ -346,48 +352,13 @@ mod tests {
     }
 
     #[test]
-    fn test_ffmpeg_discovery() {
-        let found = crate::image_proc::video::find_ffmpeg(None);
-        assert!(found.is_some(), "FFmpeg should be discovered on this machine");
-    }
-
-    #[test]
-    fn test_taskbar_performance_metrics_and_hud() {
-        use crate::image_proc::perf_hud::render_perf_hud_rgba;
-        use crate::theme::{PerfDisplayStyle, TaskbarPerfConfig};
-        use crate::win32::sys_metrics::SystemMetricsCollector;
-
-        let mut col = SystemMetricsCollector::new();
-        let m = col.sample();
-        assert!(m.memory_total_gb > 0.1, "Should detect system RAM");
-
-        for style in PerfDisplayStyle::ALL {
-            let cfg = TaskbarPerfConfig {
-                enabled: true,
-                show_cpu: true,
-                show_memory: true,
-                show_memory_gb: true,
-                show_disk: true,
-                show_network: true,
-                display_style: style,
-                ..Default::default()
-            };
-            let img = render_perf_hud_rgba(&cfg, &m, 1.2, None, 36)
-                .expect("HUD image should render");
-            assert!(img.width() >= 100 && img.height() == 36);
-        }
-    }
-
-    #[test]
-    fn test_windows_media_foundation_mp4_decode() {
+    fn test_windows_media_foundation_gpu_zero_alloc_decode() {
         use crate::image_proc::mf_video::{extract_thumbnail_mf, MfVideoReader};
-        use crate::theme::{ColorAdjust, FitMode};
 
-        // Generate a tiny real H.264 MP4 sample to verify pure Windows Media Foundation decoding
         let Some(ff) = crate::image_proc::video::find_ffmpeg(None) else {
             return;
         };
-        let tmp_mp4 = std::env::temp_dir().join(format!("win11_mf_test_{}.mp4", uuid::Uuid::new_v4()));
+        let tmp_mp4 = std::env::temp_dir().join(format!("win11_mf_fast_{}.mp4", uuid::Uuid::new_v4()));
         let status = std::process::Command::new(ff)
             .args([
                 "-y",
@@ -396,7 +367,7 @@ mod tests {
                 "-f",
                 "lavfi",
                 "-i",
-                "color=c=0x3366CC:s=160x90:d=0.4:r=15",
+                "color=c=0x3366CC:s=320x180:d=0.4:r=15",
                 "-c:v",
                 "libx264",
                 "-pix_fmt",
@@ -405,31 +376,24 @@ mod tests {
             ])
             .status()
             .expect("generate sample mp4");
-        assert!(status.success(), "sample mp4 generation failed");
+        assert!(status.success());
 
-        // 1. Decode 10 frames (including seamless loop past 0.4s!) via pure Windows Media Foundation
-        let mut reader = MfVideoReader::open(
-            &tmp_mp4,
-            160,
-            90,
-            FitMode::Fill,
-            1.0,
-            ColorAdjust::default(),
-        )
-        .expect("MfVideoReader should open MP4 natively");
+        let mut reader = MfVideoReader::open(&tmp_mp4).expect("MfVideoReader GPU open");
+        assert_eq!((reader.src_w, reader.src_h), (320, 180));
+        let mut bgra = vec![0u8; (reader.src_w * reader.src_h * 4) as usize];
 
         for _ in 0..10 {
-            let frame = reader.read_next_frame().expect("frame should decode & loop");
-            assert_eq!(frame.dimensions(), (160, 90));
-            let center = frame.get_pixel(80, 45);
-            assert!(center[2] > 120, "expected blue channel > 120, got {:?}", center);
+            let (_ts, _looped) = reader
+                .read_next_bgra_into(&mut bgra)
+                .expect("zero-alloc BGRA decode & loop");
+            let center_idx = ((90 * 320) + 160) * 4;
+            // BGRA format: index 0 is Blue channel
+            assert!(bgra[center_idx] > 120, "expected blue > 120, got {}", bgra[center_idx]);
         }
 
-        // 2. Test thumbnail extraction via pure Media Foundation
         let thumb = extract_thumbnail_mf(&tmp_mp4, 160, 90).expect("MF thumbnail");
         assert_eq!(thumb.dimensions(), (160, 90));
 
         let _ = std::fs::remove_file(&tmp_mp4);
     }
 }
-

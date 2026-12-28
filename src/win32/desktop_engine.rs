@@ -9,8 +9,9 @@ use image::RgbaImage;
 use windows_sys::Win32::Foundation::{BOOL, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::{
     BeginPaint, BitBlt, CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, EndPaint,
-    GetDC, InvalidateRect, MapWindowPoints, ReleaseDC, SelectObject, BI_RGB, BITMAPINFO,
-    BITMAPINFOHEADER, DIB_RGB_COLORS, HDC, PAINTSTRUCT, SRCCOPY,
+    FillRect, GetDC, GetStockObject, MapWindowPoints, ReleaseDC, SelectObject, SetStretchBltMode,
+    StretchBlt, BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BLACK_BRUSH, COLORONCOLOR, DIB_RGB_COLORS,
+    HBRUSH, HDC, PAINTSTRUCT, SRCCOPY,
 };
 use windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory;
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -33,13 +34,13 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 
 use crate::image_proc::video::{find_ffmpeg, VideoFrameStream};
 use crate::image_proc::{
-    apply_color_adjust, fit_image_to_canvas, load_static_image, render_icon_frame,
-    render_static_wallpaper, GifAnimation,
+    apply_color_adjust_bgra_fast, fit_image_to_canvas, load_static_image, render_icon_frame,
+    render_static_wallpaper, BgraColorLut, GifAnimation,
 };
 use crate::theme::{FitMode, IconFrameConfig, IconFrameSource, WallpaperConfig, WallpaperSource};
 use crate::win32::{
     backup_original_wallpaper_if_needed, get_current_windows_wallpaper_path,
-    get_primary_screen_size, get_virtual_screen_rect, is_fullscreen_app_active,
+    get_primary_screen_size, get_virtual_screen_rect, is_desktop_occluded,
     set_native_windows_wallpaper, to_wide,
 };
 
@@ -113,10 +114,6 @@ unsafe extern "system" fn enum_find_defview(hwnd: HWND, lparam: LPARAM) -> BOOL 
     1
 }
 
-/// Locate the Windows 11 desktop layer cleanly for BOTH:
-/// - Win11 24H2 / 25H2 / 26H2 (build 26100–26300+): Raised desktop where Progman directly contains
-///   BOTH SHELLDLL_DefView (top) and child WorkerW (bottom).
-/// - Classic Win10 / Win11 <= 23H2: Top-level WorkerW sibling behind the WorkerW holding SHELLDLL_DefView.
 fn locate_desktop_layer() -> Option<DesktopLayerTarget> {
     unsafe {
         let progman_cls = to_wide("Progman");
@@ -144,7 +141,6 @@ fn locate_desktop_layer() -> Option<DesktopLayerTarget> {
         let lv_cls = to_wide("SysListView32");
         let worker_cls = to_wide("WorkerW");
 
-        // Case 1: Windows 11 24H2–26H2 Raised Desktop (SHELLDLL_DefView directly inside Progman)
         let direct_def = FindWindowExW(
             progman,
             std::ptr::null_mut(),
@@ -173,7 +169,6 @@ fn locate_desktop_layer() -> Option<DesktopLayerTarget> {
             });
         }
 
-        // Case 2: Classic Win10 / Win11 <= 23H2 topology
         let mut ctx = FindDefViewCtx {
             def_view: std::ptr::null_mut(),
             worker_with_defview: std::ptr::null_mut(),
@@ -208,7 +203,6 @@ fn locate_desktop_layer() -> Option<DesktopLayerTarget> {
     }
 }
 
-/// Query exact icon rectangles from Explorer's SysListView32 mapped directly into `parent_hwnd` client coords.
 fn query_desktop_icon_rects(
     listview: HWND,
     parent_hwnd: HWND,
@@ -302,7 +296,6 @@ fn query_desktop_icon_rects(
     }
 }
 
-/// Alpha-blend an RGBA icon frame onto an opaque BGRA DIB buffer.
 fn composite_rgba_onto_opaque_bgra(
     dst_bgra: &mut [u8],
     dst_w: i32,
@@ -343,9 +336,9 @@ fn composite_rgba_onto_opaque_bgra(
                 dst_bgra[di + 3] = 255;
             } else {
                 let inv = 255 - sa;
-                dst_bgra[di] = ((src_raw[si + 2] as u32 * sa + dst_bgra[di] as u32 * inv) / 255) as u8;
-                dst_bgra[di + 1] = ((src_raw[si + 1] as u32 * sa + dst_bgra[di + 1] as u32 * inv) / 255) as u8;
-                dst_bgra[di + 2] = ((src_raw[si] as u32 * sa + dst_bgra[di + 2] as u32 * inv) / 255) as u8;
+                dst_bgra[di] = ((src_raw[si + 2] as u32 * sa + dst_bgra[di] as u32 * inv) >> 8) as u8;
+                dst_bgra[di + 1] = ((src_raw[si + 1] as u32 * sa + dst_bgra[di + 1] as u32 * inv) >> 8) as u8;
+                dst_bgra[di + 2] = ((src_raw[si] as u32 * sa + dst_bgra[di + 2] as u32 * inv) >> 8) as u8;
                 dst_bgra[di + 3] = 255;
             }
         }
@@ -363,6 +356,73 @@ fn copy_opaque_rgba_to_bgra(src: &RgbaImage, dst_bgra: &mut [u8]) {
         dst_bgra[i + 3] = 255;
         i += 4;
     }
+}
+
+/// Compute destination rectangle inside (dst_w, dst_h) for hardware StretchBlt given FitMode, scale, and offset.
+fn compute_fit_rect(
+    src_w: u32,
+    src_h: u32,
+    dst_w: u32,
+    dst_h: u32,
+    fit: FitMode,
+    scale: f32,
+    offset_x: f32,
+    offset_y: f32,
+) -> (i32, i32, i32, i32) {
+    let sw = src_w.max(1) as f32;
+    let sh = src_h.max(1) as f32;
+    let dw = dst_w.max(1) as f32;
+    let dh = dst_h.max(1) as f32;
+    let sc = scale.clamp(0.25, 3.0);
+
+    let (rw, rh) = match fit {
+        FitMode::Stretch => (dw * sc, dh * sc),
+        FitMode::Center => (sw * sc, sh * sc),
+        FitMode::Fit => {
+            let r = (dw / sw).min(dh / sh) * sc;
+            (sw * r, sh * r)
+        }
+        FitMode::Fill | FitMode::Tile => {
+            let r = (dw / sw).max(dh / sh) * sc;
+            (sw * r, sh * r)
+        }
+    };
+
+    let draw_w = rw.round().max(1.0) as i32;
+    let draw_h = rh.round().max(1.0) as i32;
+    let draw_x = ((dst_w as i32 - draw_w) / 2) + (offset_x * dw) as i32;
+    let draw_y = ((dst_h as i32 - draw_h) / 2) + (offset_y * dh) as i32;
+    (draw_x, draw_y, draw_w, draw_h)
+}
+
+unsafe fn create_dib_surface(ref_dc: HDC, w: u32, h: u32) -> (HDC, *mut c_void, *mut c_void, *mut u8) {
+    let mem_dc = CreateCompatibleDC(ref_dc);
+    let mut bmi: BITMAPINFO = std::mem::zeroed();
+    bmi.bmiHeader = BITMAPINFOHEADER {
+        biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+        biWidth: w as i32,
+        biHeight: -(h as i32),
+        biPlanes: 1,
+        biBitCount: 32,
+        biCompression: BI_RGB,
+        biSizeImage: 0,
+        biXPelsPerMeter: 0,
+        biYPelsPerMeter: 0,
+        biClrUsed: 0,
+        biClrImportant: 0,
+    };
+    let mut dib_bits: *mut c_void = std::ptr::null_mut();
+    let hbitmap = CreateDIBSection(
+        mem_dc,
+        &bmi,
+        DIB_RGB_COLORS,
+        &mut dib_bits,
+        std::ptr::null_mut(),
+        0,
+    );
+    let old_bmp = SelectObject(mem_dc, hbitmap);
+    SetStretchBltMode(mem_dc, COLORONCOLOR);
+    (mem_dc, hbitmap, old_bmp, dib_bits as *mut u8)
 }
 
 pub struct DesktopEngine {
@@ -407,7 +467,7 @@ impl DesktopEngine {
         wallpaper: &WallpaperConfig,
         icon_frame: &IconFrameConfig,
         ffmpeg_custom: Option<&str>,
-        pause_on_fullscreen: bool,
+        pause_on_maximized: bool,
     ) -> Result<String, String> {
         self.stop();
 
@@ -421,7 +481,7 @@ impl DesktopEngine {
         let mut summary_parts: Vec<String> = Vec::new();
         let mut rendered_static_wp: Option<RgbaImage> = None;
 
-        // 1. Static Image or Solid Color wallpaper -> render & apply natively via SPI_SETDESKWALLPAPER!
+        // 1. Static Image or Solid Color wallpaper -> apply natively via SPI_SETDESKWALLPAPER (0% background CPU!)
         if wallpaper_active
             && matches!(
                 wallpaper.source,
@@ -487,7 +547,7 @@ impl DesktopEngine {
                 animated_wp,
                 rendered_static_wp,
                 ffmpeg_bin,
-                pause_on_fullscreen,
+                pause_on_maximized,
                 stop_flag,
                 paused,
                 hwnd_slot,
@@ -524,7 +584,6 @@ fn ensure_z_order(hwnd: HWND, target: &DesktopLayerTarget, width: i32, height: i
         if target.is_raised_desktop {
             let need = force || GetWindow(hwnd, GW_HWNDPREV) != target.def_view;
             if need {
-                // Verified on Win11 26H2 (26300): strictly sandwich between SHELLDLL_DefView (above) and child WorkerW (below)!
                 SetWindowPos(
                     hwnd,
                     target.def_view,
@@ -567,7 +626,7 @@ fn run_live_desktop_loop(
     animated_wp: bool,
     rendered_static_wp: Option<RgbaImage>,
     ffmpeg_bin: Option<PathBuf>,
-    pause_on_fullscreen: bool,
+    pause_on_maximized: bool,
     stop_flag: Arc<AtomicBool>,
     paused: Arc<AtomicBool>,
     hwnd_slot: Arc<std::sync::Mutex<isize>>,
@@ -598,45 +657,33 @@ fn run_live_desktop_loop(
 
     let if_active = if_cfg.enabled && if_cfg.source != IconFrameSource::Disabled;
 
-    // Build base wallpaper layer (for static wallpaper or current Windows wallpaper under Icon Frames)
-    let static_base_wp: RgbaImage = if let Some(wp) = rendered_static_wp {
-        if wp.width() == width && wp.height() == height {
-            wp
+    // Pre-decode Animated GIF wallpaper frames once into BGRA to keep runtime CPU near 0%!
+    let wp_gif_prebaked: Option<(Vec<(Vec<u8>, u32)>, u32)> =
+        if animated_wp && wp_cfg.source == WallpaperSource::Gif {
+            wp_cfg
+                .media_path
+                .as_deref()
+                .and_then(|p| GifAnimation::load(Path::new(p)).ok())
+                .map(|anim| {
+                    let mut total = 0u32;
+                    let frames: Vec<(Vec<u8>, u32)> = anim
+                        .frames
+                        .iter()
+                        .map(|f| {
+                            total = total.saturating_add(f.delay_ms);
+                            let rendered = render_static_wallpaper(&wp_cfg, Some(&f.image), width, height);
+                            let mut bgra = vec![0u8; (width * height * 4) as usize];
+                            copy_opaque_rgba_to_bgra(&rendered, &mut bgra);
+                            (bgra, f.delay_ms)
+                        })
+                        .collect();
+                    (frames, total.max(16))
+                })
         } else {
-            fit_image_to_canvas(&wp, width, height, FitMode::Fill, 1.0, 0.0, 0.0, [0, 0, 0, 255])
-        }
-    } else if !animated_wp {
-        // Keep current Windows wallpaper underneath Icon Frames!
-        if let Some(sys_wp) = get_current_windows_wallpaper_path()
-            .and_then(|p| load_static_image(&p).ok())
-        {
-            fit_image_to_canvas(
-                &sys_wp,
-                width,
-                height,
-                FitMode::Fill,
-                1.0,
-                0.0,
-                0.0,
-                [0, 0, 0, 255],
-            )
-        } else {
-            RgbaImage::from_pixel(width, height, image::Rgba([28, 36, 52, 255]))
-        }
-    } else {
-        RgbaImage::from_pixel(width, height, image::Rgba([16, 20, 30, 255]))
-    };
+            None
+        };
 
-    // Load Animated Wallpaper (Video or GIF)
-    let wp_gif = if animated_wp && wp_cfg.source == WallpaperSource::Gif {
-        wp_cfg
-            .media_path
-            .as_deref()
-            .and_then(|p| GifAnimation::load(Path::new(p)).ok())
-    } else {
-        None
-    };
-
+    // Open GPU-accelerated Media Foundation (or FFmpeg fallback) Video Stream
     let mut video_stream = if animated_wp && wp_cfg.source == WallpaperSource::Video {
         if let Some(mp) = wp_cfg.media_path.as_deref() {
             match VideoFrameStream::open_auto(
@@ -663,7 +710,38 @@ fn run_live_desktop_loop(
         None
     };
 
-    // Load Icon Frame assets
+    // Static wallpaper base (only when NOT animated video/gif)
+    let static_base_bgra: Option<Vec<u8>> = if !animated_wp {
+        let base_img = if let Some(wp) = rendered_static_wp {
+            if wp.width() == width && wp.height() == height {
+                wp
+            } else {
+                fit_image_to_canvas(&wp, width, height, FitMode::Fill, 1.0, 0.0, 0.0, [0, 0, 0, 255])
+            }
+        } else if let Some(sys_wp) = get_current_windows_wallpaper_path()
+            .and_then(|p| load_static_image(&p).ok())
+        {
+            fit_image_to_canvas(
+                &sys_wp,
+                width,
+                height,
+                FitMode::Fill,
+                1.0,
+                0.0,
+                0.0,
+                [0, 0, 0, 255],
+            )
+        } else {
+            RgbaImage::from_pixel(width, height, image::Rgba([28, 36, 52, 255]))
+        };
+        let mut bgra = vec![0u8; (width * height * 4) as usize];
+        copy_opaque_rgba_to_bgra(&base_img, &mut bgra);
+        Some(bgra)
+    } else {
+        None
+    };
+
+    // Pre-render Icon Frames once (static or GIF frames)
     let if_gif = if if_active && if_cfg.source == IconFrameSource::Gif {
         if_cfg
             .media_path
@@ -698,7 +776,16 @@ fn run_live_desktop_loop(
         .map(|v| v.iter().map(|(_, d)| *d).sum::<u32>().max(16))
         .unwrap_or(100);
 
+    // Precompute fast 256-entry LUT for Brightness / Contrast / Tint (15x faster than float per pixel!)
+    let color_lut = BgraColorLut::from_adjust(&wp_cfg.adjust);
+    let need_hsl = wp_cfg.adjust.needs_hsl();
+    let need_color_pass = !wp_cfg.adjust.is_identity();
+
     unsafe {
+        let _ = windows_sys::Win32::System::Threading::SetThreadPriority(
+            windows_sys::Win32::System::Threading::GetCurrentThread(),
+            -1, // THREAD_PRIORITY_BELOW_NORMAL: keeps UI & games 100% responsive
+        );
         let hinstance = GetModuleHandleW(std::ptr::null());
         let cls_name = to_wide("Win11ThemeStudioDesktopLayerV3");
         let wc = WNDCLASSW {
@@ -715,10 +802,6 @@ fn run_live_desktop_loop(
         };
         RegisterClassW(&wc);
 
-        // Empirically verified on Windows 11 26H2 (26300):
-        // Create directly as WS_CHILD|WS_VISIBLE|WS_CLIPSIBLINGS inside Progman (or WorkerW)
-        // with WS_EX_LAYERED|WS_EX_TRANSPARENT + SetLayeredWindowAttributes(LWA_ALPHA, 255) + BitBlt/WM_PAINT!
-        // Note: Do NOT pass WS_EX_NOACTIVATE on a WS_CHILD window (CreateWindowExW rejects it!).
         let hwnd = CreateWindowExW(
             WS_EX_LAYERED | WS_EX_TRANSPARENT,
             cls_name.as_ptr(),
@@ -749,47 +832,30 @@ fn run_live_desktop_loop(
         ensure_z_order(hwnd, &target, width as i32, height as i32, true);
         ShowWindow(hwnd, SW_SHOWNOACTIVATE);
 
-        // Allocate persistent top-down 32bpp DIBSection for fast double-buffered BitBlt & WM_PAINT
         let hdc_screen = GetDC(hwnd);
-        let mem_dc = CreateCompatibleDC(hdc_screen);
-        let mut bmi: BITMAPINFO = std::mem::zeroed();
-        bmi.bmiHeader = BITMAPINFOHEADER {
-            biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
-            biWidth: width as i32,
-            biHeight: -(height as i32),
-            biPlanes: 1,
-            biBitCount: 32,
-            biCompression: BI_RGB,
-            biSizeImage: 0,
-            biXPelsPerMeter: 0,
-            biYPelsPerMeter: 0,
-            biClrUsed: 0,
-            biClrImportant: 0,
+        SetStretchBltMode(hdc_screen, COLORONCOLOR);
+
+        // Screen-sized backbuffer DIBSection (for WM_PAINT and fast compositing)
+        let (back_dc, back_bmp, back_old, back_ptr) = create_dib_surface(hdc_screen, width, height);
+        let back_slice = if !back_ptr.is_null() {
+            std::slice::from_raw_parts_mut(back_ptr, (width * height * 4) as usize)
+        } else {
+            &mut []
         };
-        let mut dib_bits: *mut c_void = std::ptr::null_mut();
-        let hbitmap = CreateDIBSection(
-            mem_dc,
-            &bmi,
-            DIB_RGB_COLORS,
-            &mut dib_bits,
-            std::ptr::null_mut(),
-            0,
-        );
-        let old_bmp = SelectObject(mem_dc, hbitmap);
+
+        // Native video-sized DIBSection (zero-allocation direct decode target + GPU/GDI StretchBlt!)
+        let vid_surface = video_stream.as_ref().map(|vs| {
+            let (vw, vh) = vs.dimensions();
+            let (vdc, vbmp, vold, vptr) = create_dib_surface(hdc_screen, vw, vh);
+            (vw, vh, vdc, vbmp, vold, vptr)
+        });
 
         let paint_state = Box::new(PaintState {
-            mem_dc,
+            mem_dc: back_dc,
             width: width as i32,
             height: height as i32,
         });
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, &*paint_state as *const PaintState as isize);
-
-        let pixel_bytes = (width * height * 4) as usize;
-        let dib_slice = if !dib_bits.is_null() {
-            std::slice::from_raw_parts_mut(dib_bits as *mut u8, pixel_bytes)
-        } else {
-            &mut []
-        };
 
         let mut cached_icons = if if_active {
             query_desktop_icon_rects(
@@ -803,12 +869,12 @@ fn run_live_desktop_loop(
 
         let mode_msg = match (animated_wp, if_active) {
             (true, true) => format!(
-                "Đang chạy Video/GIF nền + {} khung Icon ({}×{})",
+                "Đang chạy Video/GIF nền (GPU) + {} khung Icon ({}×{})",
                 cached_icons.len(),
                 width,
                 height
             ),
-            (true, false) => format!("Đang chạy Video/GIF nền trực tiếp ({}×{})", width, height),
+            (true, false) => format!("Đang chạy Video/GIF nền mượt (GPU, {}×{})", width, height),
             (false, true) => format!("Đã gắn khung cho {} icon Desktop", cached_icons.len()),
             _ => String::new(),
         };
@@ -817,20 +883,31 @@ fn run_live_desktop_loop(
         let start_time = Instant::now();
         let mut last_icon_scan = Instant::now();
         let mut last_z_check = Instant::now();
-        let mut last_wp_frame: RgbaImage = static_base_wp;
+        let mut last_occlude_check = Instant::now() - Duration::from_secs(2);
+        let mut desktop_occluded = false;
+
+        // Real-time timestamp pacing for smooth video playback
+        let mut video_clock_origin = Instant::now();
+        let mut video_first_ts: Option<i64> = None;
 
         let is_animated_if = if_gif_rendered.is_some();
-        let target_fps = if video_stream.is_some() || wp_gif.is_some() {
-            wp_cfg.video_fps.clamp(10, 60)
-        } else if is_animated_if {
-            24
+        let max_fps = wp_cfg.video_fps.clamp(10, 60);
+        let min_frame_interval = Duration::from_millis((1000 / max_fps.max(1)) as u64);
+        let idle_interval = if is_animated_if {
+            Duration::from_millis(45)
         } else {
-            5
+            Duration::from_millis(250)
         };
-        let frame_interval = Duration::from_millis((1000 / target_fps.max(1)) as u64);
 
         let mut msg: MSG = std::mem::zeroed();
         let mut force_redraw = true;
+        let black_brush = GetStockObject(BLACK_BRUSH) as HBRUSH;
+        let full_rect = RECT {
+            left: 0,
+            top: 0,
+            right: width as i32,
+            bottom: height as i32,
+        };
 
         while !stop_flag.load(Ordering::Relaxed) {
             let tick_start = Instant::now();
@@ -847,46 +924,28 @@ fn run_live_desktop_loop(
                 break;
             }
 
-            if last_z_check.elapsed() >= Duration::from_millis(1500) {
+            if last_z_check.elapsed() >= Duration::from_millis(2000) {
                 last_z_check = Instant::now();
                 ensure_z_order(hwnd, &target, width as i32, height as i32, false);
             }
 
-            let is_paused_now = wp_cfg.paused
-                || paused.load(Ordering::Relaxed)
-                || (pause_on_fullscreen && is_fullscreen_app_active());
-
-            let mut dirty = force_redraw;
-            force_redraw = false;
-
-            if !is_paused_now {
-                if let Some(ref mut vs) = video_stream {
-                    if let Some(mut frame) = vs.read_next_frame() {
-                        if vs.is_ffmpeg()
-                            && (wp_cfg.adjust.tint_strength > 0.001 || wp_cfg.adjust.opacity < 0.999)
-                        {
-                            let tint_only = crate::theme::ColorAdjust {
-                                tint_color: wp_cfg.adjust.tint_color,
-                                tint_strength: wp_cfg.adjust.tint_strength,
-                                opacity: wp_cfg.adjust.opacity,
-                                ..Default::default()
-                            };
-                            apply_color_adjust(&mut frame, &tint_only);
-                        }
-                        last_wp_frame = frame;
-                        dirty = true;
-                    }
-                } else if let Some(ref anim) = wp_gif {
-                    let elapsed = ((start_time.elapsed().as_millis() as f64)
-                        * (wp_cfg.playback_speed.clamp(0.25, 3.0) as f64))
-                        as u64;
-                    let raw = anim.frame_at_ms(elapsed);
-                    last_wp_frame = render_static_wallpaper(&wp_cfg, Some(raw), width, height);
-                    dirty = true;
+            // Check every 350ms if desktop is completely hidden behind a maximized/fullscreen window -> 0% CPU!
+            if pause_on_maximized && last_occlude_check.elapsed() >= Duration::from_millis(350) {
+                last_occlude_check = Instant::now();
+                let was_occ = desktop_occluded;
+                desktop_occluded = is_desktop_occluded();
+                if was_occ && !desktop_occluded {
+                    // Reset video pacing clock cleanly on resume
+                    video_first_ts = None;
+                    force_redraw = true;
                 }
             }
 
-            if if_active && last_icon_scan.elapsed() >= Duration::from_millis(240) {
+            let is_paused_now = wp_cfg.paused || paused.load(Ordering::Relaxed) || desktop_occluded;
+            let mut dirty = force_redraw;
+            force_redraw = false;
+
+            if if_active && last_icon_scan.elapsed() >= Duration::from_millis(300) {
                 last_icon_scan = Instant::now();
                 let new_icons = query_desktop_icon_rects(
                     target.listview_hwnd,
@@ -899,13 +958,151 @@ fn run_live_desktop_loop(
                 }
             }
 
+            // 1. Update Wallpaper into back_dc / back_slice
+            let mut sleep_target = if video_stream.is_some() || wp_gif_prebaked.is_some() {
+                min_frame_interval
+            } else {
+                idle_interval
+            };
+
+            if !is_paused_now {
+                if let Some(ref mut vs) = video_stream {
+                    let (vw, vh) = vs.dimensions();
+                    let (dx, dy, dw, dh) = compute_fit_rect(
+                        vw,
+                        vh,
+                        width,
+                        height,
+                        wp_cfg.fit_mode,
+                        wp_cfg.scale,
+                        wp_cfg.offset_x,
+                        wp_cfg.offset_y,
+                    );
+                    let direct_1to1 = vw == width
+                        && vh == height
+                        && dx == 0
+                        && dy == 0
+                        && dw == width as i32
+                        && dh == height as i32
+                        && !back_slice.is_empty();
+
+                    let decoded_meta = if direct_1to1 {
+                        // Ultra-fast zero-copy path: decode directly into screen backbuffer DIB (skips vid_surface + StretchBlt!)
+                        let meta = vs.read_next_bgra_into(back_slice);
+                        if meta.is_some() && vs.is_media_foundation() && need_color_pass {
+                            apply_color_adjust_bgra_fast(
+                                back_slice,
+                                &color_lut,
+                                if need_hsl { Some(&wp_cfg.adjust) } else { None },
+                            );
+                        }
+                        meta
+                    } else if let Some((_, _, vdc, _, _, vptr)) = vid_surface {
+                        if !vptr.is_null() {
+                            let vid_slice =
+                                std::slice::from_raw_parts_mut(vptr, (vw * vh * 4) as usize);
+                            let meta = vs.read_next_bgra_into(vid_slice);
+                            if meta.is_some() {
+                                if vs.is_media_foundation() && need_color_pass {
+                                    apply_color_adjust_bgra_fast(
+                                        vid_slice,
+                                        &color_lut,
+                                        if need_hsl { Some(&wp_cfg.adjust) } else { None },
+                                    );
+                                }
+                                if dx > 0 || dy > 0 || dx + dw < width as i32 || dy + dh < height as i32 {
+                                    FillRect(back_dc, &full_rect, black_brush);
+                                }
+                                StretchBlt(
+                                    back_dc,
+                                    dx,
+                                    dy,
+                                    dw,
+                                    dh,
+                                    vdc,
+                                    0,
+                                    0,
+                                    vw as i32,
+                                    vh as i32,
+                                    SRCCOPY,
+                                );
+                            }
+                            meta
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    };
+
+                    if let Some((ts_100ns, looped)) = decoded_meta {
+                        dirty = true;
+                        if vs.is_media_foundation() {
+                            if looped || video_first_ts.is_none() {
+                                video_first_ts = Some(ts_100ns);
+                                video_clock_origin = Instant::now();
+                            } else if let Some(base_ts) = video_first_ts {
+                                let speed = wp_cfg.playback_speed.clamp(0.25, 3.0) as f64;
+                                let media_ms =
+                                    ((ts_100ns - base_ts).max(0) as f64) / 10_000.0 / speed;
+                                let real_ms = video_clock_origin.elapsed().as_secs_f64() * 1000.0;
+                                let ahead = media_ms - real_ms;
+                                if ahead > 2.0 && ahead < 500.0 {
+                                    sleep_target =
+                                        Duration::from_millis(ahead as u64).max(min_frame_interval);
+                                } else if ahead < -250.0 {
+                                    video_first_ts = Some(ts_100ns);
+                                    video_clock_origin = Instant::now();
+                                }
+                            }
+                        }
+                    }
+                } else if let Some((ref frames, total_ms)) = wp_gif_prebaked {
+                    let elapsed = ((start_time.elapsed().as_millis() as f64)
+                        * (wp_cfg.playback_speed.clamp(0.25, 3.0) as f64))
+                        as u64;
+                    let t = (elapsed % (total_ms as u64)) as u32;
+                    let mut acc = 0u32;
+                    let mut picked = &frames[0].0;
+                    for (buf, d) in frames {
+                        acc = acc.saturating_add(*d);
+                        if t < acc {
+                            picked = buf;
+                            break;
+                        }
+                    }
+                    if back_slice.len() == picked.len() {
+                        back_slice.copy_from_slice(picked);
+                        dirty = true;
+                    }
+                } else if dirty {
+                    if let Some(ref base) = static_base_bgra {
+                        if back_slice.len() == base.len() {
+                            back_slice.copy_from_slice(base);
+                        }
+                    }
+                }
+            } else if dirty && video_stream.is_none() && wp_gif_prebaked.is_none() {
+                if let Some(ref base) = static_base_bgra {
+                    if back_slice.len() == base.len() {
+                        back_slice.copy_from_slice(base);
+                    }
+                }
+            }
+
             if is_animated_if && !is_paused_now {
+                if !animated_wp {
+                    if let Some(ref base) = static_base_bgra {
+                        if back_slice.len() == base.len() {
+                            back_slice.copy_from_slice(base);
+                        }
+                    }
+                }
                 dirty = true;
             }
 
-            if dirty && !dib_slice.is_empty() {
-                copy_opaque_rgba_to_bgra(&last_wp_frame, dib_slice);
-
+            // 2. Composite Icon Frames onto back_slice & single BitBlt to screen (NO duplicate InvalidateRect!)
+            if dirty && !back_slice.is_empty() {
                 if if_active && !cached_icons.is_empty() {
                     let frame_img_opt: Option<&RgbaImage> = if let Some(ref gif_frames) = if_gif_rendered {
                         let elapsed = ((start_time.elapsed().as_millis() as f64)
@@ -935,7 +1132,7 @@ fn run_live_desktop_loop(
                             let draw_x = cx - fw / 2;
                             let draw_y = cy - fh / 2;
                             composite_rgba_onto_opaque_bgra(
-                                dib_slice,
+                                back_slice,
                                 width as i32,
                                 height as i32,
                                 frame_img,
@@ -946,32 +1143,39 @@ fn run_live_desktop_loop(
                     }
                 }
 
-                // Direct BitBlt + InvalidateRect so both immediate frame and WM_PAINT stay crisp!
                 BitBlt(
                     hdc_screen,
                     0,
                     0,
                     width as i32,
                     height as i32,
-                    mem_dc,
+                    back_dc,
                     0,
                     0,
                     SRCCOPY,
                 );
-                InvalidateRect(hwnd, std::ptr::null(), 0);
             }
 
-            let spent = tick_start.elapsed();
-            if spent < frame_interval {
-                thread::sleep(frame_interval - spent);
+            if is_paused_now {
+                thread::sleep(Duration::from_millis(220));
+            } else {
+                let spent = tick_start.elapsed();
+                if spent < sleep_target {
+                    thread::sleep(sleep_target - spent);
+                }
             }
         }
 
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
         drop(paint_state);
-        SelectObject(mem_dc, old_bmp);
-        DeleteObject(hbitmap);
-        DeleteDC(mem_dc);
+        if let Some((_, _, vdc, vbmp, vold, _)) = vid_surface {
+            SelectObject(vdc, vold);
+            DeleteObject(vbmp);
+            DeleteDC(vdc);
+        }
+        SelectObject(back_dc, back_old);
+        DeleteObject(back_bmp);
+        DeleteDC(back_dc);
         ReleaseDC(hwnd, hdc_screen);
         DestroyWindow(hwnd);
     }

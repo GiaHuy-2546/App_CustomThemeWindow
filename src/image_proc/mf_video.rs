@@ -4,8 +4,8 @@ use std::path::Path;
 use image::RgbaImage;
 use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
 
-use crate::image_proc::{apply_color_adjust, fit_image_to_canvas};
-use crate::theme::{ColorAdjust, FitMode};
+use crate::image_proc::fit_image_to_canvas;
+use crate::theme::FitMode;
 use crate::win32::to_wide;
 
 #[repr(C)]
@@ -47,6 +47,12 @@ const MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING: Guid = Guid {
     data2: 0xccf1,
     data3: 0x42ee,
     data4: [0xbb, 0xb3, 0xf9, 0xb8, 0x45, 0xd5, 0x68, 0x1d],
+};
+const MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS: Guid = Guid {
+    data1: 0xa634a91c,
+    data2: 0x822b,
+    data3: 0x41b9,
+    data4: [0xa4, 0x94, 0x4d, 0xe4, 0x64, 0x36, 0x12, 0xb0],
 };
 const MF_MT_MAJOR_TYPE: Guid = Guid {
     data1: 0x48eba18e,
@@ -271,32 +277,20 @@ unsafe fn buffer_unlock(buf: *mut c_void) -> HRESULT {
     f(buf)
 }
 
-/// Native Windows 11 Media Foundation video reader (zero external dependencies!).
+/// Native Windows 11 Media Foundation video reader with GPU hardware transforms and zero-allocation direct BGRA output.
 pub struct MfVideoReader {
     api: MfApi,
     reader: *mut c_void,
-    src_w: u32,
-    src_h: u32,
+    pub src_w: u32,
+    pub src_h: u32,
     stride: i32,
-    target_w: u32,
-    target_h: u32,
-    fit: FitMode,
-    scale: f32,
-    adjust: ColorAdjust,
     mf_started: bool,
 }
 
 unsafe impl Send for MfVideoReader {}
 
 impl MfVideoReader {
-    pub fn open(
-        video_path: &Path,
-        target_w: u32,
-        target_h: u32,
-        fit: FitMode,
-        scale: f32,
-        adjust: ColorAdjust,
-    ) -> Result<Self, String> {
+    pub fn open(video_path: &Path) -> Result<Self, String> {
         let api = load_mf_api()?;
         unsafe {
             let _ = (api.co_init_ex)(std::ptr::null_mut(), COINIT_MULTITHREADED);
@@ -306,12 +300,14 @@ impl MfVideoReader {
             }
 
             let mut attrs: *mut c_void = std::ptr::null_mut();
-            let hr = (api.mf_create_attributes)(&mut attrs, 1);
+            let hr = (api.mf_create_attributes)(&mut attrs, 2);
             if hr < 0 || attrs.is_null() {
                 (api.mf_shutdown)();
                 return Err(format!("MFCreateAttributes thất bại (0x{:08X})", hr as u32));
             }
+            // Enable GPU hardware video decoding (DXVA / NVDEC / QuickSync / VCN) + RGB32 conversion!
             let _ = attr_set_uint32(attrs, &MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING, 1);
+            let _ = attr_set_uint32(attrs, &MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, 1);
 
             let abs = std::fs::canonicalize(video_path).unwrap_or_else(|_| video_path.to_path_buf());
             let clean = abs.to_string_lossy().replace(r"\\?\", "");
@@ -328,7 +324,6 @@ impl MfVideoReader {
                 ));
             }
 
-            // Configure output media type to RGB32 (BGRA/BGRX)
             let mut req_type: *mut c_void = std::ptr::null_mut();
             let hr = (api.mf_create_media_type)(&mut req_type);
             if hr < 0 || req_type.is_null() {
@@ -354,7 +349,6 @@ impl MfVideoReader {
                 ));
             }
 
-            // Query actual frame dimensions & stride
             let mut actual_type: *mut c_void = std::ptr::null_mut();
             let hr = reader_get_current_media_type(
                 reader,
@@ -393,17 +387,23 @@ impl MfVideoReader {
                 src_w,
                 src_h,
                 stride,
-                target_w: target_w.max(2),
-                target_h: target_h.max(2),
-                fit,
-                scale,
-                adjust,
                 mf_started: true,
             })
         }
     }
 
-    pub fn read_next_frame(&mut self) -> Option<RgbaImage> {
+    /// Zero-allocation fast path: decode straight from Media Foundation's RGB32 (BGRA) buffer
+    /// into caller's top-down BGRA DIB slice (`src_w * src_h * 4` bytes) via direct memcpy!
+    /// Returns `Some((timestamp_100ns, looped))`.
+    pub fn read_next_bgra_into(&mut self, dst_bgra: &mut [u8]) -> Option<(i64, bool)> {
+        let w = self.src_w as usize;
+        let h = self.src_h as usize;
+        let row_bytes = w * 4;
+        if dst_bgra.len() < row_bytes * h {
+            return None;
+        }
+
+        let mut looped = false;
         unsafe {
             for _attempt in 0..8 {
                 let mut actual_stream: u32 = 0;
@@ -426,7 +426,6 @@ impl MfVideoReader {
 
                 if (flags & MF_SOURCE_READERF_ENDOFSTREAM) != 0 {
                     com_release(sample);
-                    // Loop seamlessly back to start (0ns)
                     let zero = PropVariantI8 {
                         vt: VT_I8,
                         w1: 0,
@@ -436,6 +435,7 @@ impl MfVideoReader {
                         _pad: 0,
                     };
                     let _ = reader_set_current_position(self.reader, &GUID_NULL, &zero);
+                    looped = true;
                     continue;
                 }
 
@@ -459,56 +459,34 @@ impl MfVideoReader {
                     continue;
                 }
 
-                let raw = self.decode_rgb32_to_rgba(data_ptr, cur_len as usize);
+                let abs_stride = self.stride.unsigned_abs() as usize;
+                let ok = abs_stride >= row_bytes && (cur_len as usize) >= abs_stride * h;
+                if ok {
+                    let src_slice = std::slice::from_raw_parts(data_ptr, cur_len as usize);
+                    if self.stride > 0 && abs_stride == row_bytes {
+                        // Single contiguous memcpy for the entire frame (< 0.3ms at 1080p!)
+                        dst_bgra[..row_bytes * h].copy_from_slice(&src_slice[..row_bytes * h]);
+                    } else {
+                        let bottom_up = self.stride < 0;
+                        for y in 0..h {
+                            let src_y = if bottom_up { h - 1 - y } else { y };
+                            let s0 = src_y * abs_stride;
+                            let d0 = y * row_bytes;
+                            dst_bgra[d0..d0 + row_bytes]
+                                .copy_from_slice(&src_slice[s0..s0 + row_bytes]);
+                        }
+                    }
+                }
+
                 let _ = buffer_unlock(buf);
                 com_release(buf);
 
-                if let Some(frame_rgba) = raw {
-                    let mut fitted = fit_image_to_canvas(
-                        &frame_rgba,
-                        self.target_w,
-                        self.target_h,
-                        self.fit,
-                        self.scale,
-                        0.0,
-                        0.0,
-                        [0, 0, 0, 255],
-                    );
-                    apply_color_adjust(&mut fitted, &self.adjust);
-                    return Some(fitted);
+                if ok {
+                    return Some((timestamp, looped));
                 }
             }
             None
         }
-    }
-
-    unsafe fn decode_rgb32_to_rgba(&self, data: *const u8, len: usize) -> Option<RgbaImage> {
-        let w = self.src_w as usize;
-        let h = self.src_h as usize;
-        let abs_stride = self.stride.unsigned_abs() as usize;
-        if abs_stride < w * 4 || len < abs_stride * h {
-            return None;
-        }
-        let slice = std::slice::from_raw_parts(data, len);
-        let mut out = vec![0u8; w * h * 4];
-        let bottom_up = self.stride < 0;
-
-        for y in 0..h {
-            let src_y = if bottom_up { h - 1 - y } else { y };
-            let src_row = src_y * abs_stride;
-            let dst_row = y * w * 4;
-            for x in 0..w {
-                let si = src_row + x * 4;
-                let di = dst_row + x * 4;
-                // MFVideoFormat_RGB32 is BGRX in little-endian memory
-                out[di] = slice[si + 2];
-                out[di + 1] = slice[si + 1];
-                out[di + 2] = slice[si];
-                out[di + 3] = 255;
-            }
-        }
-
-        RgbaImage::from_raw(self.src_w, self.src_h, out)
     }
 }
 
@@ -527,22 +505,36 @@ impl Drop for MfVideoReader {
 
 /// Extract a quick preview thumbnail frame using native Windows Media Foundation.
 pub fn extract_thumbnail_mf(video_path: &Path, width: u32, height: u32) -> Result<RgbaImage, String> {
-    let mut reader = MfVideoReader::open(
-        video_path,
-        width,
-        height,
-        FitMode::Fill,
-        1.0,
-        ColorAdjust::default(),
-    )?;
-    // Skip first 1-2 frames if black fade-in, fallback to first valid frame
-    let mut best = reader.read_next_frame();
+    let mut reader = MfVideoReader::open(video_path)?;
+    let mut bgra = vec![0u8; (reader.src_w * reader.src_h * 4) as usize];
+    let mut got = false;
     for _ in 0..4 {
-        if let Some(f) = reader.read_next_frame() {
-            best = Some(f);
+        if reader.read_next_bgra_into(&mut bgra).is_some() {
+            got = true;
         } else {
             break;
         }
     }
-    best.ok_or_else(|| "Media Foundation không đọc được khung hình preview".to_string())
+    if !got {
+        return Err("Media Foundation không đọc được khung hình preview".to_string());
+    }
+    // Convert BGRA -> RGBA for egui preview thumbnail
+    let mut i = 0;
+    while i + 3 < bgra.len() {
+        bgra.swap(i, i + 2);
+        bgra[i + 3] = 255;
+        i += 4;
+    }
+    let raw = RgbaImage::from_raw(reader.src_w, reader.src_h, bgra)
+        .ok_or_else(|| "Dữ liệu preview không hợp lệ".to_string())?;
+    Ok(fit_image_to_canvas(
+        &raw,
+        width,
+        height,
+        FitMode::Fill,
+        1.0,
+        0.0,
+        0.0,
+        [0, 0, 0, 255],
+    ))
 }

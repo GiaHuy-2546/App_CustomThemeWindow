@@ -64,7 +64,6 @@ struct FfmpegStream {
     child: Child,
     width: u32,
     height: u32,
-    frame_buf: Vec<u8>,
 }
 
 impl FfmpegStream {
@@ -155,7 +154,7 @@ impl FfmpegStream {
                 "-vf",
                 &vf,
                 "-pix_fmt",
-                "rgba",
+                "bgra",
                 "-f",
                 "rawvideo",
                 "pipe:1",
@@ -171,14 +170,17 @@ impl FfmpegStream {
             child,
             width: w,
             height: h,
-            frame_buf: vec![0u8; (w * h * 4) as usize],
         })
     }
 
-    fn read_next_frame(&mut self) -> Option<RgbaImage> {
+    fn read_next_bgra_into(&mut self, dst_bgra: &mut [u8]) -> Option<(i64, bool)> {
+        let need = (self.width * self.height * 4) as usize;
+        if dst_bgra.len() < need {
+            return None;
+        }
         let stdout = self.child.stdout.as_mut()?;
-        stdout.read_exact(&mut self.frame_buf).ok()?;
-        RgbaImage::from_raw(self.width, self.height, self.frame_buf.clone())
+        stdout.read_exact(&mut dst_bgra[..need]).ok()?;
+        Some((0, false))
     }
 }
 
@@ -194,34 +196,32 @@ enum VideoBackend {
     Ffmpeg(FfmpegStream),
 }
 
-/// Unified Video Decoder:
-/// 1) Primary: Native Windows 11 Media Foundation (built-in, zero external dependencies, GPU-accelerated for MP4/MOV/WMV/AVI).
-/// 2) Automatic Fallback: FFmpeg (if available on machine, for exotic formats like MKV/WebM).
+/// Zero-allocation BGRA Video Stream:
+/// 1) Primary: Native Windows 11 Media Foundation (GPU hardware decoding, direct BGRA memcpy).
+/// 2) Fallback: FFmpeg piped directly in BGRA for MKV/WebM.
 pub struct VideoFrameStream(VideoBackend);
 
 impl VideoFrameStream {
     pub fn open_auto(
         ffmpeg_custom: Option<&Path>,
         video_path: &Path,
-        width: u32,
-        height: u32,
+        target_w: u32,
+        target_h: u32,
         fps: u32,
         fit: FitMode,
         scale: f32,
         adjust: &ColorAdjust,
         speed: f32,
     ) -> Result<Self, String> {
-        // 1. Try native Windows 11 Media Foundation first (works out-of-the-box on every Win11 PC!)
-        match MfVideoReader::open(video_path, width, height, fit, scale, adjust.clone()) {
-            Ok(mf) => return Ok(VideoFrameStream(VideoBackend::MediaFoundation(mf))),
+        match MfVideoReader::open(video_path) {
+            Ok(mf) => Ok(VideoFrameStream(VideoBackend::MediaFoundation(mf))),
             Err(mf_err) => {
-                // 2. Fallback to FFmpeg if available (e.g. for .mkv / .webm)
                 if let Some(ff) = ffmpeg_custom {
                     if let Ok(fs) = FfmpegStream::spawn(
                         ff,
                         video_path,
-                        width,
-                        height,
+                        target_w,
+                        target_h,
                         fps,
                         fit,
                         scale,
@@ -232,27 +232,35 @@ impl VideoFrameStream {
                     }
                 }
                 Err(format!(
-                    "Không mở được video ({}). Hãy thử định dạng MP4 (H.264) hoặc cài thêm FFmpeg cho MKV/WebM.",
+                    "Không mở được video ({}). Hãy dùng định dạng MP4 (H.264) hoặc cài FFmpeg cho MKV/WebM.",
                     mf_err
                 ))
             }
         }
     }
 
-    pub fn is_ffmpeg(&self) -> bool {
-        matches!(self.0, VideoBackend::Ffmpeg(_))
+    pub fn dimensions(&self) -> (u32, u32) {
+        match &self.0 {
+            VideoBackend::MediaFoundation(mf) => (mf.src_w, mf.src_h),
+            VideoBackend::Ffmpeg(ff) => (ff.width, ff.height),
+        }
     }
 
-    pub fn read_next_frame(&mut self) -> Option<RgbaImage> {
+    pub fn is_media_foundation(&self) -> bool {
+        matches!(self.0, VideoBackend::MediaFoundation(_))
+    }
+
+    /// Decode directly into caller's BGRA DIB buffer (zero heap allocation!).
+    /// Returns `Some((timestamp_100ns, looped))`.
+    pub fn read_next_bgra_into(&mut self, dst_bgra: &mut [u8]) -> Option<(i64, bool)> {
         match &mut self.0 {
-            VideoBackend::MediaFoundation(mf) => mf.read_next_frame(),
-            VideoBackend::Ffmpeg(ff) => ff.read_next_frame(),
+            VideoBackend::MediaFoundation(mf) => mf.read_next_bgra_into(dst_bgra),
+            VideoBackend::Ffmpeg(ff) => ff.read_next_bgra_into(dst_bgra),
         }
     }
 }
 
 /// Extract a single preview thumbnail frame from a video file.
-/// Uses native Windows Media Foundation first, falling back to FFmpeg if available.
 pub fn extract_video_thumbnail_auto(
     ffmpeg_custom: Option<&str>,
     video_path: &Path,

@@ -48,9 +48,9 @@ impl ThemeManager {
         mgr.reload_themes();
         if mgr.themes.is_empty() {
             let defaults = vec![
-                ThemeProfile::preset_midnight_neon(),
-                ThemeProfile::preset_sakura_glass(),
-                ThemeProfile::preset_cyber_minimal(),
+                ThemeProfile::preset_morning_mist(),
+                ThemeProfile::preset_warm_linen(),
+                ThemeProfile::preset_calm_slate(),
                 ThemeProfile::preset_clean_stock(),
             ];
             for t in defaults {

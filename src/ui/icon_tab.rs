@@ -271,10 +271,13 @@ pub fn show_icon_tab(
 
         ui.add_space(10.0);
         ui.horizontal_wrapped(|ui| {
-            if ui.button("Áp dụng mũi tên Shortcut (Cần quyền UAC)").clicked() {
+            if ui
+                .button("Áp dụng mũi tên Shortcut (Tự xóa cache Icon & làm mới Explorer)")
+                .clicked()
+            {
                 action.apply_shortcut_arrow = true;
             }
-            if ui.button("Làm mới Explorer để hiện ngay").clicked() {
+            if ui.button("Xóa Icon Cache & Làm mới Explorer").clicked() {
                 action.restart_explorer = true;
             }
         });

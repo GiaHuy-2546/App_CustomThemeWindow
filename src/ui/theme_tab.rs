@@ -187,24 +187,24 @@ pub fn show_theme_tab(
             .inner_margin(14.0)
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
-                    // Clean soft color swatch
+                    // Clean soft color swatch (Wallpaper + Icon Frame preview)
                     let (swatch_rect, _) =
                         ui.allocate_exact_size(egui::vec2(44.0, 44.0), egui::Sense::hover());
                     let c1 = theme.wallpaper.solid_color;
-                    let c2 = theme.taskbar.primary_color;
+                    let c2 = theme.icon_frame.fill_color;
                     ui.painter().rect_filled(
                         swatch_rect,
                         Rounding::same(8.0),
                         Color32::from_rgb(c1[0], c1[1], c1[2]),
                     );
-                    let bottom_bar = egui::Rect::from_min_max(
-                        egui::pos2(swatch_rect.left() + 4.0, swatch_rect.bottom() - 11.0),
-                        egui::pos2(swatch_rect.right() - 4.0, swatch_rect.bottom() - 4.0),
+                    let mini_frame = egui::Rect::from_center_size(
+                        swatch_rect.center(),
+                        egui::vec2(20.0, 20.0),
                     );
                     ui.painter().rect_filled(
-                        bottom_bar,
-                        Rounding::same(3.0),
-                        Color32::from_rgb(c2[0], c2[1], c2[2]),
+                        mini_frame,
+                        Rounding::same(5.0),
+                        Color32::from_rgba_unmultiplied(c2[0], c2[1], c2[2], 210),
                     );
                     ui.painter().rect_stroke(
                         swatch_rect,

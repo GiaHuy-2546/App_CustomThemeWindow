@@ -1,6 +1,5 @@
 pub mod icon_tab;
 pub mod preview;
-pub mod taskbar_tab;
 pub mod theme_tab;
 pub mod wallpaper_tab;
 
@@ -61,7 +60,6 @@ pub fn subtle_text(dark: bool) -> Color32 {
 enum NavTab {
     Themes,
     Wallpaper,
-    Taskbar,
     Icons,
     Settings,
 }
@@ -262,7 +260,6 @@ impl eframe::App for StudioApp {
                     let nav_items = [
                         (NavTab::Themes, "Thư viện Theme"),
                         (NavTab::Wallpaper, "Nền Desktop"),
-                        (NavTab::Taskbar, "Thanh Taskbar"),
                         (NavTab::Icons, "Khung Icon & Mũi tên"),
                         (NavTab::Settings, "Cài đặt & Hệ thống"),
                     ];
@@ -330,7 +327,7 @@ impl eframe::App for StudioApp {
                         {
                             let _ = self.runtime.restore_defaults(false);
                             let _ = self.manager.set_active_theme_id(None);
-                            self.set_status("Đã khôi phục nền & taskbar mặc định Windows 11.", false);
+                            self.set_status("Đã khôi phục nền & icon mặc định Windows 11.", false);
                         }
 
                         ui.add_space(6.0);
@@ -562,14 +559,6 @@ impl eframe::App for StudioApp {
                                     self.manager.settings.ffmpeg_path.as_deref(),
                                 );
                             }
-                            NavTab::Taskbar => {
-                                taskbar_tab::show_taskbar_tab(
-                                    ui,
-                                    &mut self.draft,
-                                    &mut self.preview_cache,
-                                    self.manager.settings.ffmpeg_path.as_deref(),
-                                );
-                            }
                             NavTab::Icons => {
                                 let icon_act = icon_tab::show_icon_tab(
                                     ui,
@@ -578,20 +567,20 @@ impl eframe::App for StudioApp {
                                     self.manager.settings.ffmpeg_path.as_deref(),
                                 );
                                 if icon_act.apply_shortcut_arrow {
-                                    match shortcut_arrow::apply_shortcut_arrow(
-                                        &self.draft.shortcut_arrow,
-                                        &self.manager.icons_dir,
-                                    ) {
-                                        Ok(msg) => self.set_status(msg, false),
-                                        Err(e) => self.set_status(e, true),
-                                    }
+                                    // Apply shortcut arrow (clears icon cache & restarts Explorer) and re-attach Desktop layer!
+                                    let theme_copy = self.draft.clone();
+                                    self.apply_theme_now(theme_copy, true);
                                 }
                                 if icon_act.restart_explorer {
                                     match shortcut_arrow::restart_explorer() {
-                                        Ok(()) => self.set_status(
-                                            "Đã làm mới Windows Explorer.",
-                                            false,
-                                        ),
+                                        Ok(()) => {
+                                            let theme_copy = self.draft.clone();
+                                            let _ = self.runtime.apply_theme(&theme_copy, &self.manager.settings, false);
+                                            self.set_status(
+                                                "Đã làm mới bộ nhớ đệm Icon và Windows Explorer.",
+                                                false,
+                                            );
+                                        }
                                         Err(e) => self.set_status(e, true),
                                     }
                                 }
@@ -821,8 +810,8 @@ impl StudioApp {
 
             if ui
                 .checkbox(
-                    &mut self.manager.settings.pause_video_on_fullscreen,
-                    "Tự động tạm dừng Video nền khi chơi game hoặc xem toàn màn hình",
+                    &mut self.manager.settings.pause_video_on_maximized,
+                    "Tự động tạm dừng nền động khi có cửa sổ phóng to / toàn màn hình (giảm CPU xuống 0%)",
                 )
                 .changed()
             {
@@ -894,7 +883,7 @@ impl StudioApp {
                         .spawn();
                 }
                 if ui
-                    .button("Khôi phục toàn bộ (Nền + Taskbar + Mũi tên Shortcut)")
+                    .button("Khôi phục toàn bộ (Nền Desktop + Khung Icon + Mũi tên Shortcut)")
                     .clicked()
                 {
                     let _ = self.runtime.restore_defaults(true);

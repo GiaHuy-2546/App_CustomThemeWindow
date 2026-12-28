@@ -46,6 +46,10 @@ impl ColorAdjust {
             && self.tint_strength < 0.001
             && (self.opacity - 1.0).abs() < 0.001
     }
+
+    pub fn needs_hsl(&self) -> bool {
+        self.saturation.abs() > 0.001 || self.hue_shift.abs() > 0.05
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -93,7 +97,7 @@ impl WallpaperSource {
             WallpaperSource::SolidColor => "Màu đơn / Gradient",
             WallpaperSource::Image => "Hình ảnh (PNG/JPG/WEBP)",
             WallpaperSource::Gif => "Ảnh động (GIF)",
-            WallpaperSource::Video => "Video động (MP4/WEBM/MKV)",
+            WallpaperSource::Video => "Video động (MP4/MOV/WMV)",
         }
     }
 
@@ -144,239 +148,6 @@ impl Default for WallpaperConfig {
             video_fps: 30,
             playback_speed: 1.0,
             paused: false,
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub enum TaskbarStyleMode {
-    SystemDefault,
-    Transparent,
-    Blur,
-    Acrylic,
-    SolidColor,
-    Gradient,
-    Image,
-    Gif,
-    Video,
-}
-
-impl TaskbarStyleMode {
-    pub fn label(&self) -> &'static str {
-        match self {
-            TaskbarStyleMode::SystemDefault => "Mặc định Windows 11",
-            TaskbarStyleMode::Transparent => "Trong suốt hoàn toàn",
-            TaskbarStyleMode::Blur => "Kính mờ (Blur)",
-            TaskbarStyleMode::Acrylic => "Kính Acrylic (Win11)",
-            TaskbarStyleMode::SolidColor => "Màu đơn tùy chỉnh",
-            TaskbarStyleMode::Gradient => "Dải màu Gradient",
-            TaskbarStyleMode::Image => "Ảnh nền tùy chỉnh",
-            TaskbarStyleMode::Gif => "Ảnh động GIF",
-            TaskbarStyleMode::Video => "Video nền động",
-        }
-    }
-
-    pub const ALL: [TaskbarStyleMode; 9] = [
-        TaskbarStyleMode::SystemDefault,
-        TaskbarStyleMode::Transparent,
-        TaskbarStyleMode::Blur,
-        TaskbarStyleMode::Acrylic,
-        TaskbarStyleMode::SolidColor,
-        TaskbarStyleMode::Gradient,
-        TaskbarStyleMode::Image,
-        TaskbarStyleMode::Gif,
-        TaskbarStyleMode::Video,
-    ];
-
-    pub fn uses_overlay_canvas(&self) -> bool {
-        matches!(
-            self,
-            TaskbarStyleMode::Gradient
-                | TaskbarStyleMode::Image
-                | TaskbarStyleMode::Gif
-                | TaskbarStyleMode::Video
-        )
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub enum TaskbarAlignment {
-    SystemDefault,
-    Left,
-    Center,
-}
-
-impl TaskbarAlignment {
-    pub fn label(&self) -> &'static str {
-        match self {
-            TaskbarAlignment::SystemDefault => "Giữ nguyên hệ thống",
-            TaskbarAlignment::Left => "Căn trái",
-            TaskbarAlignment::Center => "Căn giữa (Win11)",
-        }
-    }
-
-    pub const ALL: [TaskbarAlignment; 3] = [
-        TaskbarAlignment::SystemDefault,
-        TaskbarAlignment::Left,
-        TaskbarAlignment::Center,
-    ];
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub enum PerfDisplayStyle {
-    TextOnly,
-    TextWithBars,
-    TextWithAnimatedWave,
-    TextWithAnimatedRunner,
-    TextWithCustomGif,
-}
-
-impl PerfDisplayStyle {
-    pub fn label(&self) -> &'static str {
-        match self {
-            PerfDisplayStyle::TextOnly => "Chỉ số & Phần trăm gọn nhẹ",
-            PerfDisplayStyle::TextWithBars => "Số % + Thanh tiến trình động",
-            PerfDisplayStyle::TextWithAnimatedWave => "Số % + Sóng năng lượng động theo tải",
-            PerfDisplayStyle::TextWithAnimatedRunner => "Số % + Linh vật chạy động theo CPU (RunCat)",
-            PerfDisplayStyle::TextWithCustomGif => "Số % + Ảnh động GIF tùy chọn",
-        }
-    }
-
-    pub const ALL: [PerfDisplayStyle; 5] = [
-        PerfDisplayStyle::TextOnly,
-        PerfDisplayStyle::TextWithBars,
-        PerfDisplayStyle::TextWithAnimatedWave,
-        PerfDisplayStyle::TextWithAnimatedRunner,
-        PerfDisplayStyle::TextWithCustomGif,
-    ];
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub enum PerfPosition {
-    RightNearTray,
-    LeftSide,
-    CenterLeft,
-}
-
-impl PerfPosition {
-    pub fn label(&self) -> &'static str {
-        match self {
-            PerfPosition::RightNearTray => "Bên phải (cạnh khay hệ thống)",
-            PerfPosition::LeftSide => "Bên trái thanh Taskbar",
-            PerfPosition::CenterLeft => "Giữa lệch trái",
-        }
-    }
-
-    pub const ALL: [PerfPosition; 3] = [
-        PerfPosition::RightNearTray,
-        PerfPosition::LeftSide,
-        PerfPosition::CenterLeft,
-    ];
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct TaskbarPerfConfig {
-    pub enabled: bool,
-    pub show_cpu: bool,
-    pub show_memory: bool,
-    pub show_memory_gb: bool,
-    pub show_disk: bool,
-    pub show_network: bool,
-    pub show_battery: bool,
-    pub display_style: PerfDisplayStyle,
-    pub custom_gif_path: Option<String>,
-    pub gif_react_to_load: bool,
-    pub position: PerfPosition,
-    pub offset_x: i32,
-    pub offset_y: i32,
-    pub font_size: f32,
-    pub text_color: [u8; 4],
-    pub accent_color: [u8; 4],
-    pub warning_color: [u8; 4],
-    pub bg_color: [u8; 4],
-    pub bg_corner_radius: f32,
-    pub refresh_ms: u32,
-}
-
-impl Default for TaskbarPerfConfig {
-    fn default() -> Self {
-        Self {
-            enabled: false,
-            show_cpu: true,
-            show_memory: true,
-            show_memory_gb: false,
-            show_disk: false,
-            show_network: true,
-            show_battery: false,
-            display_style: PerfDisplayStyle::TextWithBars,
-            custom_gif_path: None,
-            gif_react_to_load: true,
-            position: PerfPosition::RightNearTray,
-            offset_x: 0,
-            offset_y: 0,
-            font_size: 13.0,
-            text_color: [32, 41, 56, 255],
-            accent_color: [37, 99, 200, 255],
-            warning_color: [198, 72, 68, 255],
-            bg_color: [248, 250, 252, 205],
-            bg_corner_radius: 8.0,
-            refresh_ms: 800,
-        }
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct TaskbarConfig {
-    pub enabled: bool,
-    pub style: TaskbarStyleMode,
-    pub media_path: Option<String>,
-    pub primary_color: [u8; 4],
-    pub secondary_color: [u8; 4],
-    pub gradient_angle: f32,
-    pub adjust: ColorAdjust,
-    pub fit_mode: FitMode,
-    pub scale: f32,
-    pub height_px: u32,
-    pub corner_radius: f32,
-    pub margin_x: u32,
-    pub margin_bottom: u32,
-    pub border_enabled: bool,
-    pub border_color: [u8; 4],
-    pub border_thickness: f32,
-    pub alignment: TaskbarAlignment,
-    pub auto_hide: Option<bool>,
-    pub video_fps: u32,
-    pub performance: TaskbarPerfConfig,
-}
-
-impl Default for TaskbarConfig {
-    fn default() -> Self {
-        Self {
-            enabled: true,
-            style: TaskbarStyleMode::Acrylic,
-            media_path: None,
-            primary_color: [242, 246, 251, 210],
-            secondary_color: [226, 234, 245, 210],
-            gradient_angle: 90.0,
-            adjust: ColorAdjust {
-                opacity: 0.90,
-                ..ColorAdjust::default()
-            },
-            fit_mode: FitMode::Fill,
-            scale: 1.0,
-            height_px: 48,
-            corner_radius: 10.0,
-            margin_x: 12,
-            margin_bottom: 4,
-            border_enabled: true,
-            border_color: [198, 210, 226, 170],
-            border_thickness: 1.0,
-            alignment: TaskbarAlignment::Center,
-            auto_hide: None,
-            video_fps: 24,
-            performance: TaskbarPerfConfig::default(),
         }
     }
 }
@@ -479,7 +250,7 @@ impl ShortcutArrowMode {
             ShortcutArrowMode::Hidden => "Ẩn hoàn toàn mũi tên",
             ShortcutArrowMode::MinimalDot => "Chấm tròn tối giản",
             ShortcutArrowMode::ModernArrow => "Mũi tên nhỏ tùy chỉnh màu",
-            ShortcutArrowMode::Sparkle => "Biểu tượng ngôi sao / kim cương",
+            ShortcutArrowMode::Sparkle => "Biểu tượng ngôi sao nhỏ",
             ShortcutArrowMode::CustomImage => "Ảnh / Icon tùy chọn (.png/.ico)",
         }
     }
@@ -528,7 +299,6 @@ pub struct ThemeProfile {
     pub created_at: String,
     pub updated_at: String,
     pub wallpaper: WallpaperConfig,
-    pub taskbar: TaskbarConfig,
     pub icon_frame: IconFrameConfig,
     pub shortcut_arrow: ShortcutArrowConfig,
 }
@@ -539,12 +309,11 @@ impl Default for ThemeProfile {
         Self {
             id: Uuid::new_v4().to_string(),
             name: "Sương Sớm (Morning Mist)".to_string(),
-            description: "Tông sáng dịu nhẹ kiểu Windows 11 Mica, dễ nhìn và gọn gàng".to_string(),
+            description: "Nền sáng dịu nhẹ kiểu Windows 11 Mica cùng khung icon mờ gọn gàng".to_string(),
             author: "Win11 Theme Studio".to_string(),
             created_at: now.clone(),
             updated_at: now,
             wallpaper: WallpaperConfig::default(),
-            taskbar: TaskbarConfig::default(),
             icon_frame: IconFrameConfig::default(),
             shortcut_arrow: ShortcutArrowConfig::default(),
         }
@@ -556,14 +325,14 @@ impl ThemeProfile {
         self.updated_at = Utc::now().to_rfc3339();
     }
 
-    pub fn preset_midnight_neon() -> Self {
+    pub fn preset_morning_mist() -> Self {
         Self::default()
     }
 
-    pub fn preset_sakura_glass() -> Self {
+    pub fn preset_warm_linen() -> Self {
         let now = Utc::now().to_rfc3339();
         Self {
-            id: "preset-warm-sand".to_string(),
+            id: "preset-warm-linen".to_string(),
             name: "Giấy Ấm (Warm Linen)".to_string(),
             description: "Tông kem ấm dịu mắt, khung icon bo tròn mềm mại và ẩn mũi tên shortcut".to_string(),
             author: "Win11 Theme Studio".to_string(),
@@ -577,31 +346,6 @@ impl ThemeProfile {
                 gradient_end_color: [228, 218, 206, 255],
                 gradient_angle: 145.0,
                 ..WallpaperConfig::default()
-            },
-            taskbar: TaskbarConfig {
-                enabled: true,
-                style: TaskbarStyleMode::Gradient,
-                primary_color: [250, 246, 240, 225],
-                secondary_color: [238, 231, 221, 225],
-                corner_radius: 12.0,
-                margin_x: 20,
-                margin_bottom: 6,
-                border_enabled: true,
-                border_color: [212, 200, 186, 180],
-                border_thickness: 1.0,
-                performance: TaskbarPerfConfig {
-                    enabled: true,
-                    show_cpu: true,
-                    show_memory: true,
-                    show_network: false,
-                    display_style: PerfDisplayStyle::TextWithBars,
-                    text_color: [62, 52, 44, 255],
-                    accent_color: [168, 114, 72, 255],
-                    warning_color: [194, 76, 68, 255],
-                    bg_color: [252, 249, 244, 210],
-                    ..TaskbarPerfConfig::default()
-                },
-                ..TaskbarConfig::default()
             },
             icon_frame: IconFrameConfig {
                 enabled: true,
@@ -623,12 +367,12 @@ impl ThemeProfile {
         }
     }
 
-    pub fn preset_cyber_minimal() -> Self {
+    pub fn preset_calm_slate() -> Self {
         let now = Utc::now().to_rfc3339();
         Self {
             id: "preset-calm-slate".to_string(),
             name: "Đêm Dịu (Calm Slate)".to_string(),
-            description: "Tông tối xám xanh dịu mắt cho ban đêm, thanh Taskbar kính mờ và hiển thị CPU/RAM".to_string(),
+            description: "Tông tối xám xanh dịu mắt cho ban đêm, khung icon bo góc nhẹ".to_string(),
             author: "Win11 Theme Studio".to_string(),
             created_at: now.clone(),
             updated_at: now,
@@ -640,30 +384,6 @@ impl ThemeProfile {
                 gradient_end_color: [48, 59, 74, 255],
                 gradient_angle: 135.0,
                 ..WallpaperConfig::default()
-            },
-            taskbar: TaskbarConfig {
-                enabled: true,
-                style: TaskbarStyleMode::Acrylic,
-                primary_color: [32, 38, 48, 205],
-                secondary_color: [42, 50, 62, 205],
-                corner_radius: 10.0,
-                margin_x: 10,
-                margin_bottom: 4,
-                border_color: [86, 98, 118, 130],
-                border_thickness: 1.0,
-                performance: TaskbarPerfConfig {
-                    enabled: true,
-                    show_cpu: true,
-                    show_memory: true,
-                    show_network: true,
-                    display_style: PerfDisplayStyle::TextWithAnimatedWave,
-                    text_color: [232, 238, 246, 255],
-                    accent_color: [96, 165, 224, 255],
-                    warning_color: [224, 108, 96, 255],
-                    bg_color: [24, 29, 38, 185],
-                    ..TaskbarPerfConfig::default()
-                },
-                ..TaskbarConfig::default()
             },
             icon_frame: IconFrameConfig {
                 enabled: true,
@@ -702,12 +422,6 @@ impl ThemeProfile {
                 source: WallpaperSource::SystemDefault,
                 ..WallpaperConfig::default()
             },
-            taskbar: TaskbarConfig {
-                enabled: false,
-                style: TaskbarStyleMode::SystemDefault,
-                alignment: TaskbarAlignment::SystemDefault,
-                ..TaskbarConfig::default()
-            },
             icon_frame: IconFrameConfig {
                 enabled: false,
                 source: IconFrameSource::Disabled,
@@ -728,7 +442,7 @@ pub struct AppSettings {
     pub start_with_windows: bool,
     pub start_minimized_to_tray: bool,
     pub ffmpeg_path: Option<String>,
-    pub pause_video_on_fullscreen: bool,
+    pub pause_video_on_maximized: bool,
     pub ui_dark_mode: bool,
     pub dismissed_install_prompt: bool,
 }
@@ -740,7 +454,7 @@ impl Default for AppSettings {
             start_with_windows: false,
             start_minimized_to_tray: true,
             ffmpeg_path: None,
-            pause_video_on_fullscreen: true,
+            pause_video_on_maximized: true,
             ui_dark_mode: false,
             dismissed_install_prompt: false,
         }

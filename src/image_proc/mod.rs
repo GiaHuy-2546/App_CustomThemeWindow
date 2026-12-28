@@ -1,5 +1,4 @@
 pub mod mf_video;
-pub mod perf_hud;
 pub mod showcase;
 pub mod video;
 
@@ -142,6 +141,73 @@ fn hsl_to_rgb(h: f32, s: f32, l: f32) -> (f32, f32, f32) {
         hue_to_rgb(p, q, h),
         hue_to_rgb(p, q, h - 1.0 / 3.0),
     )
+}
+
+/// Precomputed 256-entry RGB lookup tables for ultra-fast Brightness + Contrast + Tint on live video frames.
+pub struct BgraColorLut {
+    pub lut_b: [u8; 256],
+    pub lut_g: [u8; 256],
+    pub lut_r: [u8; 256],
+}
+
+impl BgraColorLut {
+    pub fn from_adjust(adj: &ColorAdjust) -> Self {
+        let mut lut_b = [0u8; 256];
+        let mut lut_g = [0u8; 256];
+        let mut lut_r = [0u8; 256];
+        let contrast_factor = ((1.0 + adj.contrast).max(0.05)).powf(1.2);
+        let tint_s = adj.tint_strength.clamp(0.0, 1.0);
+        let op = adj.opacity.clamp(0.0, 1.0);
+        let tr = adj.tint_color[0] as f32 / 255.0;
+        let tg = adj.tint_color[1] as f32 / 255.0;
+        let tb = adj.tint_color[2] as f32 / 255.0;
+
+        for i in 0..256 {
+            let base = i as f32 / 255.0;
+            let bc = ((base - 0.5) * contrast_factor + 0.5 + adj.brightness).clamp(0.0, 1.0);
+            let r = (bc * (1.0 - tint_s) + tr * tint_s) * op;
+            let g = (bc * (1.0 - tint_s) + tg * tint_s) * op;
+            let b = (bc * (1.0 - tint_s) + tb * tint_s) * op;
+            lut_r[i] = clamp_u8(r * 255.0);
+            lut_g[i] = clamp_u8(g * 255.0);
+            lut_b[i] = clamp_u8(b * 255.0);
+        }
+        Self { lut_b, lut_g, lut_r }
+    }
+}
+
+/// Apply fast LUT (and optional HSL) color adjustment directly in-place on a BGRA slice.
+pub fn apply_color_adjust_bgra_fast(
+    bgra: &mut [u8],
+    lut: &BgraColorLut,
+    hsl_opt: Option<&ColorAdjust>,
+) {
+    if let Some(adj) = hsl_opt {
+        let hue_delta = adj.hue_shift / 360.0;
+        let sat_mul = 1.0 + adj.saturation;
+        let mut i = 0;
+        while i + 3 < bgra.len() {
+            let b = lut.lut_b[bgra[i] as usize] as f32 / 255.0;
+            let g = lut.lut_g[bgra[i + 1] as usize] as f32 / 255.0;
+            let r = lut.lut_r[bgra[i + 2] as usize] as f32 / 255.0;
+            let (mut h, mut s, l) = rgb_to_hsl(r, g, b);
+            h = (h + hue_delta).rem_euclid(1.0);
+            s = (s * sat_mul).clamp(0.0, 1.0);
+            let (nr, ng, nb) = hsl_to_rgb(h, s, l);
+            bgra[i] = clamp_u8(nb * 255.0);
+            bgra[i + 1] = clamp_u8(ng * 255.0);
+            bgra[i + 2] = clamp_u8(nr * 255.0);
+            i += 4;
+        }
+    } else {
+        let mut i = 0;
+        while i + 3 < bgra.len() {
+            bgra[i] = lut.lut_b[bgra[i] as usize];
+            bgra[i + 1] = lut.lut_g[bgra[i + 1] as usize];
+            bgra[i + 2] = lut.lut_r[bgra[i + 2] as usize];
+            i += 4;
+        }
+    }
 }
 
 pub fn apply_color_adjust(img: &mut RgbaImage, adj: &ColorAdjust) {
@@ -719,23 +785,83 @@ pub fn render_shortcut_badge_rgba(cfg: &ShortcutArrowConfig, size: u32) -> RgbaI
     canvas
 }
 
-/// Write a valid multi-resolution Windows `.ico` file containing PNG-encoded 256, 64, 32, and 16 px icons.
-pub fn save_rgba_as_ico(master: &RgbaImage, out_path: &Path) -> Result<(), String> {
-    let sizes: [u32; 4] = [16, 32, 64, 256];
-    let mut png_blobs: Vec<(u32, Vec<u8>)> = Vec::with_capacity(sizes.len());
+/// Encode an RGBA image as an uncompressed 32-bit ICO DIB entry (BITMAPINFOHEADER + bottom-up BGRA XOR + 1-bit AND mask).
+/// This guarantees 100% transparent shortcut overlays on Windows 11 without black squares!
+fn encode_ico_dib_32bpp(img: &RgbaImage) -> Vec<u8> {
+    let w = img.width();
+    let h = img.height();
+    let xor_size = (w * h * 4) as usize;
+    let and_row_bytes = (((w + 31) / 32) * 4) as usize;
+    let and_size = and_row_bytes * (h as usize);
 
-    for &sz in &sizes {
+    let mut out = Vec::with_capacity(40 + xor_size + and_size);
+    // BITMAPINFOHEADER (40 bytes) — biHeight must be 2 * h in ICO format (XOR + AND)
+    out.extend_from_slice(&40u32.to_le_bytes()); // biSize
+    out.extend_from_slice(&(w as i32).to_le_bytes()); // biWidth
+    out.extend_from_slice(&((h * 2) as i32).to_le_bytes()); // biHeight
+    out.extend_from_slice(&1u16.to_le_bytes()); // biPlanes
+    out.extend_from_slice(&32u16.to_le_bytes()); // biBitCount
+    out.extend_from_slice(&0u32.to_le_bytes()); // biCompression = BI_RGB
+    out.extend_from_slice(&((xor_size + and_size) as u32).to_le_bytes()); // biSizeImage
+    out.extend_from_slice(&0i32.to_le_bytes()); // biXPelsPerMeter
+    out.extend_from_slice(&0i32.to_le_bytes()); // biYPelsPerMeter
+    out.extend_from_slice(&0u32.to_le_bytes()); // biClrUsed
+    out.extend_from_slice(&0u32.to_le_bytes()); // biClrImportant
+
+    // XOR bitmap: bottom-up BGRA
+    for y in (0..h).rev() {
+        for x in 0..w {
+            let p = *img.get_pixel(x, y);
+            out.push(p[2]);
+            out.push(p[1]);
+            out.push(p[0]);
+            out.push(p[3]);
+        }
+    }
+
+    // AND mask: bottom-up 1bpp (bit=1 means transparent, bit=0 means opaque)
+    let mut and_buf = vec![0u8; and_size];
+    for y in 0..h {
+        let src_y = h - 1 - y;
+        let row_off = (y as usize) * and_row_bytes;
+        for x in 0..w {
+            let p = *img.get_pixel(x, src_y);
+            if p[3] < 16 {
+                and_buf[row_off + (x as usize) / 8] |= 0x80 >> (x % 8);
+            }
+        }
+    }
+    out.extend_from_slice(&and_buf);
+    out
+}
+
+/// Write a Windows 11-safe multi-resolution `.ico` file:
+/// - Uncompressed 32-bit DIB + AND mask for 16, 32, 48, 64 px (required by Explorer Shell Icons\29!)
+/// - PNG-encoded 256x256 for high-DPI Jumbo icons
+pub fn save_rgba_as_ico(master: &RgbaImage, out_path: &Path) -> Result<(), String> {
+    let dib_sizes: [u32; 4] = [16, 32, 48, 64];
+    let mut entries: Vec<(u32, Vec<u8>)> = Vec::with_capacity(5);
+
+    for &sz in &dib_sizes {
         let resized = if master.width() == sz && master.height() == sz {
             master.clone()
         } else {
             image::imageops::resize(master, sz, sz, FilterType::Lanczos3)
         };
-        let mut buf = Vec::new();
-        DynamicImage::ImageRgba8(resized)
-            .write_to(&mut std::io::Cursor::new(&mut buf), image::ImageFormat::Png)
-            .map_err(|e| format!("Lỗi mã hóa PNG cho ICO: {}", e))?;
-        png_blobs.push((sz, buf));
+        entries.push((sz, encode_ico_dib_32bpp(&resized)));
     }
+
+    // 256x256 PNG entry
+    let big = if master.width() == 256 && master.height() == 256 {
+        master.clone()
+    } else {
+        image::imageops::resize(master, 256, 256, FilterType::Lanczos3)
+    };
+    let mut png_buf = Vec::new();
+    DynamicImage::ImageRgba8(big)
+        .write_to(&mut std::io::Cursor::new(&mut png_buf), image::ImageFormat::Png)
+        .map_err(|e| format!("Lỗi mã hóa PNG cho ICO: {}", e))?;
+    entries.push((256, png_buf));
 
     if let Some(parent) = out_path.parent() {
         let _ = std::fs::create_dir_all(parent);
@@ -743,24 +869,23 @@ pub fn save_rgba_as_ico(master: &RgbaImage, out_path: &Path) -> Result<(), Strin
 
     let mut file = File::create(out_path).map_err(|e| format!("Không tạo được file ICO: {}", e))?;
 
-    // ICONDIR header (6 bytes)
-    let count = png_blobs.len() as u16;
-    file.write_all(&0u16.to_le_bytes()).map_err(|e| e.to_string())?; // Reserved
-    file.write_all(&1u16.to_le_bytes()).map_err(|e| e.to_string())?; // Type = 1 (ICO)
+    let count = entries.len() as u16;
+    file.write_all(&0u16.to_le_bytes()).map_err(|e| e.to_string())?;
+    file.write_all(&1u16.to_le_bytes()).map_err(|e| e.to_string())?;
     file.write_all(&count.to_le_bytes()).map_err(|e| e.to_string())?;
 
     let mut offset: u32 = 6 + (count as u32) * 16;
-    for (sz, blob) in &png_blobs {
+    for (sz, blob) in &entries {
         let dim = if *sz >= 256 { 0u8 } else { *sz as u8 };
         file.write_all(&[dim, dim, 0, 0]).map_err(|e| e.to_string())?;
-        file.write_all(&1u16.to_le_bytes()).map_err(|e| e.to_string())?; // Planes
-        file.write_all(&32u16.to_le_bytes()).map_err(|e| e.to_string())?; // BitCount
+        file.write_all(&1u16.to_le_bytes()).map_err(|e| e.to_string())?;
+        file.write_all(&32u16.to_le_bytes()).map_err(|e| e.to_string())?;
         file.write_all(&(blob.len() as u32).to_le_bytes()).map_err(|e| e.to_string())?;
         file.write_all(&offset.to_le_bytes()).map_err(|e| e.to_string())?;
         offset += blob.len() as u32;
     }
 
-    for (_, blob) in &png_blobs {
+    for (_, blob) in &entries {
         file.write_all(blob).map_err(|e| e.to_string())?;
     }
 
