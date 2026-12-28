@@ -1,6 +1,7 @@
 pub mod d3d11_video;
 pub mod desktop_engine;
 pub mod desktop_snapshot;
+pub mod icon_drawer;
 pub mod installer;
 pub mod shortcut_arrow;
 pub mod tray;
@@ -84,6 +85,28 @@ pub fn toggle_daemon_pause() -> bool {
     }
     unsafe {
         PostMessageW(hwnd, tray::WM_DAEMON_TOGGLE_PAUSE, 0, 0);
+    }
+    true
+}
+
+pub fn reload_daemon_drawer() -> bool {
+    let hwnd = find_daemon_hwnd();
+    if hwnd.is_null() {
+        return false;
+    }
+    unsafe {
+        PostMessageW(hwnd, tray::WM_DAEMON_RELOAD_DRAWER, 0, 0);
+    }
+    true
+}
+
+pub fn toggle_daemon_drawer() -> bool {
+    let hwnd = find_daemon_hwnd();
+    if hwnd.is_null() {
+        return false;
+    }
+    unsafe {
+        PostMessageW(hwnd, tray::WM_DAEMON_TOGGLE_DRAWER, 0, 0);
     }
     true
 }
@@ -321,9 +344,10 @@ pub fn is_start_with_windows() -> bool {
     false
 }
 
-/// Focused, lightweight Desktop Wallpaper + Icon Frame + Shortcut Arrow runtime.
+/// Focused, lightweight Desktop Wallpaper + Icon Frame + Shortcut Arrow + Mobile-Style Icon Drawer runtime.
 pub struct ThemeRuntime {
     desktop: Mutex<desktop_engine::DesktopEngine>,
+    drawer: Mutex<Option<icon_drawer::IconDrawerEngine>>,
     cache_dir: PathBuf,
     icons_dir: PathBuf,
     paused: Arc<std::sync::atomic::AtomicBool>,
@@ -339,10 +363,50 @@ impl ThemeRuntime {
                 cache_dir.clone(),
                 paused.clone(),
             )),
+            drawer: Mutex::new(None),
             cache_dir,
             icons_dir,
             paused,
         }
+    }
+
+    pub fn sync_icon_drawer(
+        &self,
+        settings_path: &Path,
+        cfg: &crate::theme::IconDrawerConfig,
+        active_icon_frame: Option<crate::theme::IconFrameConfig>,
+    ) {
+        if let Ok(mut slot) = self.drawer.lock() {
+            if let Some(ref engine) = *slot {
+                engine.reload(cfg.clone(), active_icon_frame);
+            } else if cfg.enabled {
+                *slot = Some(icon_drawer::IconDrawerEngine::spawn(
+                    settings_path.to_path_buf(),
+                    cfg.clone(),
+                    active_icon_frame,
+                ));
+            }
+        }
+    }
+
+    pub fn toggle_drawer_open(&self) {
+        if let Ok(slot) = self.drawer.lock() {
+            if let Some(ref engine) = *slot {
+                engine.toggle_open();
+            }
+        }
+    }
+
+    pub fn toggle_real_desktop_icons(&self) {
+        let currently_vis = desktop_snapshot::are_real_desktop_icons_visible();
+        let next_vis = !currently_vis;
+        if let Ok(slot) = self.drawer.lock() {
+            if let Some(ref engine) = *slot {
+                engine.set_real_icons_visible(next_vis);
+                return;
+            }
+        }
+        let _ = desktop_snapshot::set_real_desktop_icons_visible(next_vis);
     }
 
     pub fn apply_theme(
@@ -392,6 +456,12 @@ impl ThemeRuntime {
     }
 
     pub fn restore_defaults(&self, include_shortcut_arrow: bool) -> Result<(), String> {
+        if let Ok(mut slot) = self.drawer.lock() {
+            if let Some(mut eng) = slot.take() {
+                eng.stop();
+            }
+        }
+        let _ = desktop_snapshot::set_real_desktop_icons_visible(true);
         if let Ok(mut desk) = self.desktop.lock() {
             desk.stop();
         }
@@ -403,6 +473,12 @@ impl ThemeRuntime {
     }
 
     pub fn shutdown(&self) {
+        if let Ok(mut slot) = self.drawer.lock() {
+            if let Some(mut eng) = slot.take() {
+                eng.stop();
+            }
+        }
+        let _ = desktop_snapshot::set_real_desktop_icons_visible(true);
         if let Ok(mut desk) = self.desktop.lock() {
             desk.stop();
         }

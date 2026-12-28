@@ -27,17 +27,24 @@ pub const TRAY_WINDOW_TITLE: &str = "Win11 Theme Studio Daemon";
 pub const WM_DAEMON_STOP: u32 = WM_USER + 99;
 pub const WM_DAEMON_TOGGLE_PAUSE: u32 = WM_USER + 100;
 pub const WM_DAEMON_RESTORE_AND_STOP: u32 = WM_USER + 101;
+pub const WM_DAEMON_RELOAD_DRAWER: u32 = WM_USER + 102;
+pub const WM_DAEMON_TOGGLE_DRAWER: u32 = WM_USER + 103;
 
 const WM_TRAY_ICON: u32 = WM_APP + 42;
 const CMD_OPEN_STUDIO: usize = 1001;
 const CMD_TOGGLE_PAUSE: usize = 1002;
 const CMD_RESTORE_DEFAULT: usize = 1003;
 const CMD_EXIT: usize = 1004;
+const CMD_TOGGLE_DRAWER: usize = 1005;
+const CMD_TOGGLE_REAL_ICONS: usize = 1006;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TrayCommand {
     OpenStudio,
     TogglePause,
+    ToggleDrawer,
+    ToggleRealIcons,
+    ReloadDrawer,
     RestoreDefault,
     Exit,
 }
@@ -70,6 +77,18 @@ unsafe extern "system" fn tray_wnd_proc(
             }
             0
         }
+        WM_DAEMON_RELOAD_DRAWER => {
+            if let Some(ref tx) = *std::ptr::addr_of!(TRAY_TX) {
+                let _ = tx.send(TrayCommand::ReloadDrawer);
+            }
+            0
+        }
+        WM_DAEMON_TOGGLE_DRAWER => {
+            if let Some(ref tx) = *std::ptr::addr_of!(TRAY_TX) {
+                let _ = tx.send(TrayCommand::ToggleDrawer);
+            }
+            0
+        }
         WM_TRAY_ICON => {
             let ev = (lparam & 0xFFFF) as u32;
             if ev == WM_LBUTTONDBLCLK {
@@ -80,6 +99,8 @@ unsafe extern "system" fn tray_wnd_proc(
                 let menu = CreatePopupMenu();
                 if !menu.is_null() {
                     AppendMenuW(menu, MF_STRING, CMD_OPEN_STUDIO, to_wide("Mở Win11 Theme Studio").as_ptr());
+                    AppendMenuW(menu, MF_STRING, CMD_TOGGLE_DRAWER, to_wide("Mở / Đóng Ngăn kéo Icon").as_ptr());
+                    AppendMenuW(menu, MF_STRING, CMD_TOGGLE_REAL_ICONS, to_wide("Ẩn / Hiện icon Desktop thật").as_ptr());
                     AppendMenuW(menu, MF_STRING, CMD_TOGGLE_PAUSE, to_wide("Tạm dừng / Tiếp tục nền động").as_ptr());
                     AppendMenuW(menu, MF_STRING, CMD_RESTORE_DEFAULT, to_wide("Khôi phục mặc định Windows 11").as_ptr());
                     AppendMenuW(menu, MF_SEPARATOR, 0, std::ptr::null());
@@ -108,6 +129,12 @@ unsafe extern "system" fn tray_wnd_proc(
                 match cmd {
                     CMD_OPEN_STUDIO => {
                         let _ = tx.send(TrayCommand::OpenStudio);
+                    }
+                    CMD_TOGGLE_DRAWER => {
+                        let _ = tx.send(TrayCommand::ToggleDrawer);
+                    }
+                    CMD_TOGGLE_REAL_ICONS => {
+                        let _ = tx.send(TrayCommand::ToggleRealIcons);
                     }
                     CMD_TOGGLE_PAUSE => {
                         let _ = tx.send(TrayCommand::TogglePause);

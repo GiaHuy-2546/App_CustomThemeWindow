@@ -174,6 +174,62 @@ fn main() {
         return;
     }
 
+    // 4d. Live Icon Drawer verification (--drawer-verify <out_dir> [vertical])
+    if let Some(pos) = args.iter().position(|a| a == "--drawer-verify") {
+        let out_dir = args
+            .get(pos + 1)
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| std::env::temp_dir().join("win11_drawer_verify"));
+        let is_vert = args.iter().any(|a| a == "vertical");
+        let _ = std::fs::create_dir_all(&out_dir);
+        let tmp_settings = out_dir.join("settings.json");
+
+        let real_items = crate::win32::desktop_snapshot::enumerate_real_desktop_items(52);
+        let keys: Vec<String> = real_items.iter().map(|i| i.key.clone()).collect();
+        let mut cfg = crate::theme::IconDrawerConfig::default();
+        cfg.enabled = true;
+        cfg.hide_real_desktop_icons = true;
+        cfg.orientation = if is_vert {
+            crate::theme::DrawerOrientation::Vertical
+        } else {
+            crate::theme::DrawerOrientation::Horizontal
+        };
+        // Split real icons into 3 friendly sample zones to verify VíDụ.png layout!
+        let z1 = cfg.add_zone("Ứng dụng chính".to_string());
+        let z2 = cfg.add_zone("Công cụ & Học tập".to_string());
+        let z3 = cfg.add_zone("Giải trí".to_string());
+        for (i, k) in keys.iter().enumerate() {
+            let zid = match i % 3 {
+                0 => &z1,
+                1 => &z2,
+                _ => &z3,
+            };
+            if let Some(z) = cfg.zones.iter_mut().find(|z| z.id == *zid) {
+                z.item_keys.push(k.clone());
+            }
+        }
+
+        let mut engine = crate::win32::icon_drawer::IconDrawerEngine::spawn(
+            tmp_settings,
+            cfg,
+            None,
+        );
+        std::thread::sleep(std::time::Duration::from_millis(450));
+        let vis_while_hidden = crate::win32::desktop_snapshot::are_real_desktop_icons_visible();
+        engine.toggle_open();
+        std::thread::sleep(std::time::Duration::from_secs(5));
+        engine.stop();
+        let vis_after_stop = crate::win32::desktop_snapshot::are_real_desktop_icons_visible();
+        let report = format!(
+            "items={}\nvis_while_drawer_on={}\nvis_after_stop={}\n",
+            keys.len(),
+            vis_while_hidden,
+            vis_after_stop
+        );
+        let _ = std::fs::write(out_dir.join("report.txt"), report);
+        return;
+    }
+
     let mut manager = ThemeManager::new();
     let app_ico = manager.icons_dir.join("app_icon.ico");
     let _ = ensure_app_icon_ico(&app_ico);
@@ -187,8 +243,18 @@ fn main() {
             manager.cache_dir.clone(),
             manager.icons_dir.clone(),
         ));
-        if let Some(active) = manager.get_active_theme() {
+        let active_frame = if let Some(active) = manager.get_active_theme() {
             let _ = runtime.apply_theme(&active, &manager.settings, false);
+            Some(active.icon_frame.clone())
+        } else {
+            None
+        };
+        if manager.settings.icon_drawer.enabled {
+            runtime.sync_icon_drawer(
+                &manager.settings_path,
+                &manager.settings.icon_drawer,
+                active_frame,
+            );
         }
         win32::trim_process_working_set();
 
@@ -204,6 +270,21 @@ fn main() {
                 }
                 TrayCommand::TogglePause => {
                     let _ = runtime.toggle_pause();
+                }
+                TrayCommand::ToggleDrawer => {
+                    runtime.toggle_drawer_open();
+                }
+                TrayCommand::ToggleRealIcons => {
+                    runtime.toggle_real_desktop_icons();
+                }
+                TrayCommand::ReloadDrawer => {
+                    let fresh = ThemeManager::new();
+                    let fresh_frame = fresh.get_active_theme().map(|t| t.icon_frame);
+                    runtime.sync_icon_drawer(
+                        &fresh.settings_path,
+                        &fresh.settings.icon_drawer,
+                        fresh_frame,
+                    );
                 }
                 TrayCommand::RestoreDefault => {
                     let _ = runtime.restore_defaults(false);
@@ -424,5 +505,61 @@ mod tests {
         assert_eq!(thumb.dimensions(), (160, 90));
 
         let _ = std::fs::remove_file(&tmp_mp4);
+    }
+
+    #[test]
+    fn test_icon_drawer_zones_never_lose_icons() {
+        use crate::theme::IconDrawerConfig;
+
+        let mut cfg = IconDrawerConfig::default();
+        let keys = vec![
+            "Chrome.lnk".to_string(),
+            "Steam.lnk".to_string(),
+            "Code.lnk".to_string(),
+            "Notes.lnk".to_string(),
+        ];
+        assert!(cfg.reconcile_with_items(&keys));
+        assert_eq!(cfg.zones.len(), 1);
+        assert_eq!(cfg.all_ordered_keys(), keys);
+
+        let z2 = cfg.add_zone("Game".to_string());
+        let z1 = cfg.zones[0].id.clone();
+
+        // Cross-zone drag & drop
+        assert!(cfg.move_item_to_slot("Steam.lnk", &z2, 0));
+        assert_eq!(cfg.zones[0].item_keys, vec!["Chrome.lnk", "Code.lnk", "Notes.lnk"]);
+        assert_eq!(cfg.zones[1].item_keys, vec!["Steam.lnk"]);
+
+        // Same-zone reorder (move Chrome after Notes)
+        assert!(cfg.move_item_to_slot("Chrome.lnk", &z1, 3));
+        assert_eq!(cfg.zones[0].item_keys, vec!["Code.lnk", "Notes.lnk", "Chrome.lnk"]);
+
+        // Rename zone
+        assert!(cfg.rename_zone(&z2, "Trò chơi".to_string()));
+        assert_eq!(cfg.zones[1].name, "Trò chơi");
+
+        // New real desktop icon gets added without disrupting existing top zone
+        let keys2 = vec![
+            "Chrome.lnk".to_string(),
+            "Steam.lnk".to_string(),
+            "Code.lnk".to_string(),
+            "Notes.lnk".to_string(),
+            "Discord.lnk".to_string(),
+        ];
+        assert!(cfg.reconcile_with_items(&keys2));
+        assert_eq!(cfg.all_ordered_keys().len(), 5);
+        assert!(cfg.zones[1].item_keys.contains(&"Discord.lnk".to_string()));
+
+        // Merge z2 into z1 -> NEVER loses any icon!
+        assert!(cfg.merge_zone_into(&z2, &z1));
+        assert_eq!(cfg.zones.len(), 1);
+        assert_eq!(cfg.zones[0].item_keys.len(), 5);
+        for k in &keys2 {
+            assert!(cfg.zones[0].item_keys.contains(k));
+        }
+
+        // Cannot merge/remove the last remaining zone
+        assert!(!cfg.merge_zone_into(&z1, &z1));
+        assert_eq!(cfg.zones.len(), 1);
     }
 }

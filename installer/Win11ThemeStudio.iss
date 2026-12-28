@@ -1,6 +1,6 @@
 ; Inno Setup 6 Installer Script for Win11 Theme Studio (Lively-Wallpaper-style Windows Setup Wizard)
 #ifndef MyAppVersion
-  #define MyAppVersion "1.5.0"
+  #define MyAppVersion "1.6.0"
 #endif
 
 [Setup]

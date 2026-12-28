@@ -19,7 +19,7 @@
 ## Tải về & Cài đặt (Bộ cài đặt chuẩn Windows 11 như Lively Wallpaper)
 
 1. Vào mục **[Releases (Bản phát hành mới nhất)](https://github.com/GiaHuy-2546/App_CustomThemeWindow/releases/latest)**.
-2. Tải tệp **`Win11ThemeStudio-Setup-v1.5.0.exe`** *(trình cài đặt hoàn chỉnh cho Windows 11)*.
+2. Tải tệp **`Win11ThemeStudio-Setup-v1.6.0.exe`** *(trình cài đặt hoàn chỉnh cho Windows 11)*.
 3. Nhấp đúp chạy trình cài đặt:
    - Chọn thư mục cài đặt (mặc định `%LocalAppData%\Programs\Win11ThemeStudio`, không cần quyền Admin để cài).
    - Tích chọn tạo biểu tượng ngoài **Desktop** và **Tự động chạy nền nhẹ cùng Windows 11** nếu muốn.
@@ -36,6 +36,7 @@ Sau khi bấm **Áp dụng lên Desktop**, bạn có thể **đóng cửa sổ S
 
 | Chế độ đang chạy nền (`--daemon`) | CPU sử dụng | RAM (Working Set) | Ghi chú |
 |---|---:|---:|---|
+| **Ngăn kéo Icon (đang ẩn / chờ ở rìa màn hình)** | **0.0%** | **~2–4 MB** | Thuần Win32 `GetMessageW`, không dùng WebView/Chromium |
 | **Ảnh tĩnh + 18 Khung Icon** | **0.0%** | **~0.5 MB** | GDI tĩnh siêu nhẹ |
 | **Video động (GPU Direct3D 11) + 18 Khung Icon** | **~0.14%** | **~12.8 MB** | Giải mã H.264/HEVC & vẽ khung 100% trên GPU |
 | **Khi phóng to cửa sổ làm việc / chơi game** | **0.0%** | **~12.8 MB** | Tự động tạm dừng hoàn toàn khi Desktop bị che |
@@ -72,7 +73,16 @@ Sau khi bấm **Áp dụng lên Desktop**, bạn có thể **đóng cửa sổ S
 
 ---
 
-### 4. Giao diện tối giản, thoáng, dịu mắt & Quản lý Theme linh hoạt
+### 4. Ngăn kéo Icon ẩn/hiện như điện thoại (Mới ở v1.6.0!)
+- **Tự động ẩn icon thật ngoài Desktop** để khoe trọn hình nền động sạch sẽ (vẫn giữ nguyên file thật 100%, tự hiện lại khi tắt/khôi phục).
+- **Nút bấm mờ ở bất kỳ rìa/góc màn hình nào** (12 vị trí: trên/dưới/trái/phải/4 góc; hình thang bo góc, hình vuông/chữ nhật bo góc hoặc viên thuốc).
+- **Bấm để mở, bấm lại nút hoặc click ra ngoài / nhấn `Esc` để ẩn** — mượt mà, **0.0% CPU** khi chờ và tự giải phóng bộ đệm ảnh khi đóng để tối ưu RAM.
+- **Kéo thả tự nhiên giữa các vùng & sắp xếp lại trong vùng** với thanh chỉ báo vị trí rõ ràng; đổi bố cục **Ngang / Dọc** ngay trong ngăn kéo.
+- **Sửa tên vùng (hỗ trợ gõ tiếng Việt IME), thêm vùng mới, gộp vùng (không bao giờ tự xóa icon)**, đồng bộ thứ tự về Desktop thật và tùy chỉnh chi tiết màu sắc/độ mờ/kích thước ngay trong tab **Ngăn kéo Icon**.
+
+---
+
+### 5. Giao diện tối giản, thoáng, dịu mắt & Quản lý Theme linh hoạt
 - Phong cách **Windows 11 Fluent tối giản**, mặc định tông **Sáng dịu** và nút đổi nhanh sang **Tối dịu mắt** (không màu neon chói mắt).
 - Tạo theme mới, lưu chỉnh sửa, nhân bản, xóa, xuất/nhập file `.json`, kèm sẵn 4 bộ theme dịu mắt (*Sương Sớm*, *Giấy Ấm*, *Đêm Dịu*, *Windows 11 Mặc định*) và biểu tượng **System Tray** gọn nhẹ.
 

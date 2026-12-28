@@ -1,3 +1,4 @@
+pub mod drawer_tab;
 pub mod icon_tab;
 pub mod preview;
 pub mod theme_tab;
@@ -15,8 +16,9 @@ use crate::ui::theme_tab::ThemeTabAction;
 use crate::win32::installer::{self, APP_VERSION};
 use crate::win32::shortcut_arrow;
 use crate::win32::{
-    is_daemon_running, is_start_with_windows, restore_original_windows_wallpaper,
-    set_start_with_windows, spawn_background_daemon, stop_background_daemon, toggle_daemon_pause,
+    is_daemon_running, is_start_with_windows, reload_daemon_drawer,
+    restore_original_windows_wallpaper, set_start_with_windows, spawn_background_daemon,
+    stop_background_daemon, toggle_daemon_drawer, toggle_daemon_pause,
 };
 
 /// Shared airy card container matching Windows 11 Fluent surface hierarchy (Light / Soft Dark).
@@ -61,6 +63,7 @@ enum NavTab {
     Themes,
     Wallpaper,
     Icons,
+    Drawer,
     Settings,
 }
 
@@ -70,6 +73,7 @@ pub struct StudioApp {
     draft: ThemeProfile,
     saved_snapshot: ThemeProfile,
     preview_cache: MediaPreviewCache,
+    drawer_ui: drawer_tab::DrawerUiState,
 
     new_theme_name: String,
     new_theme_desc: String,
@@ -110,6 +114,7 @@ impl StudioApp {
             draft: initial_theme,
             manager,
             preview_cache: MediaPreviewCache::new(),
+            drawer_ui: drawer_tab::DrawerUiState::default(),
             new_theme_name: String::new(),
             new_theme_desc: String::new(),
             status_msg:
@@ -199,6 +204,9 @@ impl StudioApp {
             let _ = shortcut_arrow::restore_default_shortcut_arrow();
             self.manager.settings.last_applied_shortcut_arrow = None;
         }
+        let _ = crate::win32::desktop_snapshot::set_real_desktop_icons_visible(true);
+        self.manager.settings.icon_drawer.enabled = false;
+        let _ = self.manager.save_settings();
         let _ = self.manager.set_active_theme_id(None);
         self.set_status("Đã khôi phục giao diện mặc định Windows 11.", false);
     }
@@ -265,6 +273,7 @@ impl eframe::App for StudioApp {
                         (NavTab::Themes, "Thư viện Theme"),
                         (NavTab::Wallpaper, "Nền Desktop"),
                         (NavTab::Icons, "Khung Icon & Mũi tên"),
+                        (NavTab::Drawer, "Ngăn kéo Icon"),
                         (NavTab::Settings, "Cài đặt & Hệ thống"),
                     ];
 
@@ -576,6 +585,67 @@ impl eframe::App for StudioApp {
                                         }
                                         Err(e) => self.set_status(e, true),
                                     }
+                                }
+                            }
+                            NavTab::Drawer => {
+                                let d_act = drawer_tab::show_drawer_tab(
+                                    ui,
+                                    &mut self.manager.settings.icon_drawer,
+                                    &mut self.drawer_ui,
+                                    &self.draft,
+                                    &mut self.preview_cache,
+                                    self.manager.settings.ffmpeg_path.as_deref(),
+                                );
+                                if d_act.save_and_reload {
+                                    let _ = self.manager.save_settings();
+                                    if is_daemon_running() {
+                                        let _ = reload_daemon_drawer();
+                                    } else if self.manager.settings.icon_drawer.enabled {
+                                        let _ = spawn_background_daemon();
+                                    } else {
+                                        let _ = crate::win32::desktop_snapshot::set_real_desktop_icons_visible(true);
+                                    }
+                                    self.set_status(
+                                        "Đã lưu & áp dụng Ngăn kéo Icon (tối ưu nền siêu nhẹ).",
+                                        false,
+                                    );
+                                }
+                                if d_act.toggle_open_now {
+                                    if !self.manager.settings.icon_drawer.enabled {
+                                        self.manager.settings.icon_drawer.enabled = true;
+                                    }
+                                    let _ = self.manager.save_settings();
+                                    if is_daemon_running() {
+                                        let _ = reload_daemon_drawer();
+                                        std::thread::sleep(std::time::Duration::from_millis(120));
+                                        let _ = toggle_daemon_drawer();
+                                    } else if spawn_background_daemon().is_ok() {
+                                        std::thread::sleep(std::time::Duration::from_millis(450));
+                                        let _ = toggle_daemon_drawer();
+                                    }
+                                }
+                                if d_act.toggle_real_icons_now {
+                                    let next_vis = !crate::win32::desktop_snapshot::are_real_desktop_icons_visible();
+                                    self.manager.settings.icon_drawer.hide_real_desktop_icons = !next_vis;
+                                    let _ = crate::win32::desktop_snapshot::set_real_desktop_icons_visible(next_vis);
+                                    let _ = self.manager.save_settings();
+                                    if is_daemon_running() {
+                                        let _ = reload_daemon_drawer();
+                                    }
+                                    self.set_status(
+                                        if next_vis {
+                                            "Đã hiện lại icon thật trên Desktop."
+                                        } else {
+                                            "Đã ẩn icon thật trên Desktop (các file thật vẫn an toàn nguyên vẹn)."
+                                        },
+                                        false,
+                                    );
+                                }
+                                if d_act.sync_real_positions_now {
+                                    crate::win32::desktop_snapshot::sync_real_desktop_icon_positions(
+                                        &self.manager.settings.icon_drawer.all_ordered_keys(),
+                                    );
+                                    self.set_status("Đã đồng bộ thứ tự icon lên Desktop thật.", false);
                                 }
                             }
                             NavTab::Settings => {

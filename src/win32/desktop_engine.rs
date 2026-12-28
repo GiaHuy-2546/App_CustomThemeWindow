@@ -214,6 +214,9 @@ pub(crate) fn query_desktop_icon_rects(
         return Vec::new();
     }
     unsafe {
+        if windows_sys::Win32::UI::WindowsAndMessaging::IsWindowVisible(listview) == 0 {
+            return Vec::new();
+        }
         let count = SendMessageW(listview, LVM_GETITEMCOUNT, 0, 0) as i32;
         if count <= 0 || count > 512 {
             return Vec::new();

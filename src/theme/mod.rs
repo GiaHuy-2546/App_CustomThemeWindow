@@ -574,6 +574,391 @@ impl ThemeProfile {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum DrawerEdgePosition {
+    TopCenter,
+    TopLeft,
+    TopRight,
+    BottomCenter,
+    BottomLeft,
+    BottomRight,
+    LeftCenter,
+    LeftTop,
+    LeftBottom,
+    RightCenter,
+    RightTop,
+    RightBottom,
+}
+
+impl DrawerEdgePosition {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::TopCenter => "Cạnh trên - Giữa",
+            Self::TopLeft => "Góc trên - Trái",
+            Self::TopRight => "Góc trên - Phải",
+            Self::BottomCenter => "Cạnh dưới - Giữa",
+            Self::BottomLeft => "Góc dưới - Trái",
+            Self::BottomRight => "Góc dưới - Phải",
+            Self::LeftCenter => "Cạnh trái - Giữa",
+            Self::LeftTop => "Cạnh trái - Trên",
+            Self::LeftBottom => "Cạnh trái - Dưới",
+            Self::RightCenter => "Cạnh phải - Giữa",
+            Self::RightTop => "Cạnh phải - Trên",
+            Self::RightBottom => "Cạnh phải - Dưới",
+        }
+    }
+
+    pub fn is_vertical_edge(self) -> bool {
+        matches!(
+            self,
+            Self::LeftCenter
+                | Self::LeftTop
+                | Self::LeftBottom
+                | Self::RightCenter
+                | Self::RightTop
+                | Self::RightBottom
+        )
+    }
+
+    pub const ALL: [DrawerEdgePosition; 12] = [
+        Self::TopCenter,
+        Self::TopLeft,
+        Self::TopRight,
+        Self::BottomCenter,
+        Self::BottomLeft,
+        Self::BottomRight,
+        Self::LeftCenter,
+        Self::LeftTop,
+        Self::LeftBottom,
+        Self::RightCenter,
+        Self::RightTop,
+        Self::RightBottom,
+    ];
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum DrawerHandleShape {
+    Trapezoid,
+    RoundedRect,
+    Pill,
+}
+
+impl DrawerHandleShape {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Trapezoid => "Hình thang mờ (như Ví dụ)",
+            Self::RoundedRect => "Hình vuông / Chữ nhật bo góc",
+            Self::Pill => "Viên thuốc (Pill)",
+        }
+    }
+
+    pub const ALL: [DrawerHandleShape; 3] = [Self::Trapezoid, Self::RoundedRect, Self::Pill];
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum DrawerOrientation {
+    Horizontal,
+    Vertical,
+}
+
+impl DrawerOrientation {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Horizontal => "Ngang (Các vùng xếp dải ngang)",
+            Self::Vertical => "Dọc (Các vùng xếp cột dọc)",
+        }
+    }
+
+    pub const ALL: [DrawerOrientation; 2] = [Self::Horizontal, Self::Vertical];
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum DrawerPanelPlacement {
+    Center,
+    NearHandle,
+}
+
+impl DrawerPanelPlacement {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Center => "Giữa màn hình (như Ví dụ)",
+            Self::NearHandle => "Gần nút rìa màn hình",
+        }
+    }
+
+    pub const ALL: [DrawerPanelPlacement; 2] = [Self::Center, Self::NearHandle];
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct IconDrawerZone {
+    pub id: String,
+    pub name: String,
+    pub item_keys: Vec<String>,
+}
+
+impl Default for IconDrawerZone {
+    fn default() -> Self {
+        Self {
+            id: Uuid::new_v4().to_string(),
+            name: "Vùng mới".to_string(),
+            item_keys: Vec::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct IconDrawerConfig {
+    pub enabled: bool,
+    pub hide_real_desktop_icons: bool,
+    pub sync_real_desktop_positions: bool,
+    // Handle button at screen edge
+    pub edge_position: DrawerEdgePosition,
+    pub handle_shape: DrawerHandleShape,
+    pub handle_width: u32,
+    pub handle_thickness: u32,
+    pub handle_edge_offset: i32,
+    pub handle_corner_radius: f32,
+    pub handle_color: [u8; 4],
+    pub handle_border_color: [u8; 4],
+    pub handle_show_chevron: bool,
+    pub handle_always_on_top: bool,
+    // Frosted overlay layout panel
+    pub orientation: DrawerOrientation,
+    pub placement: DrawerPanelPlacement,
+    pub panel_width_pct: f32,
+    pub panel_height_pct: f32,
+    pub panel_corner_radius: f32,
+    pub panel_color: [u8; 4],
+    pub panel_border_color: [u8; 4],
+    pub divider_color: [u8; 4],
+    pub divider_thickness: f32,
+    pub header_text_color: [u8; 4],
+    pub item_text_color: [u8; 4],
+    // Grid & behavior
+    pub icon_size_px: u32,
+    pub cell_width_px: u32,
+    pub cell_height_px: u32,
+    pub show_labels: bool,
+    pub use_theme_icon_frame: bool,
+    pub single_click_launch: bool,
+    pub hide_on_launch: bool,
+    pub show_zone_toolbar: bool,
+    // User-defined zones
+    pub zones: Vec<IconDrawerZone>,
+}
+
+impl Default for IconDrawerConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            hide_real_desktop_icons: true,
+            sync_real_desktop_positions: false,
+            edge_position: DrawerEdgePosition::TopCenter,
+            handle_shape: DrawerHandleShape::Trapezoid,
+            handle_width: 170,
+            handle_thickness: 26,
+            handle_edge_offset: 0,
+            handle_corner_radius: 10.0,
+            handle_color: [255, 241, 186, 218],
+            handle_border_color: [228, 206, 138, 210],
+            handle_show_chevron: true,
+            handle_always_on_top: true,
+            orientation: DrawerOrientation::Horizontal,
+            placement: DrawerPanelPlacement::Center,
+            panel_width_pct: 0.86,
+            panel_height_pct: 0.80,
+            panel_corner_radius: 40.0,
+            panel_color: [255, 253, 247, 224],
+            panel_border_color: [224, 216, 202, 215],
+            divider_color: [228, 144, 80, 185],
+            divider_thickness: 2.0,
+            header_text_color: [198, 106, 40, 248],
+            item_text_color: [38, 44, 54, 250],
+            icon_size_px: 52,
+            cell_width_px: 108,
+            cell_height_px: 102,
+            show_labels: true,
+            use_theme_icon_frame: false,
+            single_click_launch: true,
+            hide_on_launch: true,
+            show_zone_toolbar: true,
+            zones: Vec::new(),
+        }
+    }
+}
+
+impl IconDrawerConfig {
+    /// Ensure zones stay consistent with real desktop items without ever deleting items from the desktop.
+    /// Returns `true` if `self.zones` changed and should be saved.
+    pub fn reconcile_with_items(&mut self, real_keys: &[String]) -> bool {
+        let mut changed = false;
+        if self.zones.is_empty() {
+            self.zones.push(IconDrawerZone {
+                id: "zone-default".to_string(),
+                name: "Ứng dụng chính".to_string(),
+                item_keys: real_keys.to_vec(),
+            });
+            return true;
+        }
+
+        let valid: std::collections::HashSet<&str> =
+            real_keys.iter().map(|s| s.as_str()).collect();
+        let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+
+        for z in &mut self.zones {
+            let before = z.item_keys.len();
+            z.item_keys.retain(|k| {
+                if valid.contains(k.as_str()) && seen.insert(k.clone()) {
+                    true
+                } else {
+                    false
+                }
+            });
+            if z.item_keys.len() != before {
+                changed = true;
+            }
+        }
+
+        // Put newly discovered real desktop icons into the last zone so existing top zones stay undisturbed.
+        if let Some(last) = self.zones.last_mut() {
+            for k in real_keys {
+                if !seen.contains(k) {
+                    last.item_keys.push(k.clone());
+                    seen.insert(k.clone());
+                    changed = true;
+                }
+            }
+        }
+
+        changed
+    }
+
+    pub fn add_zone(&mut self, name: String) -> String {
+        let id = Uuid::new_v4().to_string();
+        let clean = name.trim();
+        let final_name = if clean.is_empty() {
+            format!("Vùng {}", self.zones.len() + 1)
+        } else {
+            clean.to_string()
+        };
+        self.zones.push(IconDrawerZone {
+            id: id.clone(),
+            name: final_name,
+            item_keys: Vec::new(),
+        });
+        id
+    }
+
+    pub fn rename_zone(&mut self, zone_id: &str, new_name: String) -> bool {
+        let clean = new_name.trim();
+        if clean.is_empty() {
+            return false;
+        }
+        if let Some(z) = self.zones.iter_mut().find(|z| z.id == zone_id) {
+            if z.name != clean {
+                z.name = clean.to_string();
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Merge all items from `src_id` into `dst_id` and remove `src_id`. NEVER deletes any icon!
+    pub fn merge_zone_into(&mut self, src_id: &str, dst_id: &str) -> bool {
+        if src_id == dst_id || self.zones.len() <= 1 {
+            return false;
+        }
+        let Some(src_idx) = self.zones.iter().position(|z| z.id == src_id) else {
+            return false;
+        };
+        let Some(dst_idx) = self.zones.iter().position(|z| z.id == dst_id) else {
+            return false;
+        };
+        let moved = self.zones[src_idx].item_keys.clone();
+        for k in moved {
+            if !self.zones[dst_idx].item_keys.contains(&k) {
+                self.zones[dst_idx].item_keys.push(k);
+            }
+        }
+        self.zones.remove(src_idx);
+        true
+    }
+
+    pub fn move_zone(&mut self, zone_id: &str, delta: i32) -> bool {
+        let Some(idx) = self.zones.iter().position(|z| z.id == zone_id) else {
+            return false;
+        };
+        let new_idx = idx as i32 + delta;
+        if new_idx < 0 || new_idx >= self.zones.len() as i32 {
+            return false;
+        }
+        self.zones.swap(idx, new_idx as usize);
+        true
+    }
+
+    /// Move an icon key into `(target_zone_id, target_index)`, handling both same-zone reorder
+    /// and cross-zone drag-and-drop naturally!
+    pub fn move_item_to_slot(
+        &mut self,
+        item_key: &str,
+        target_zone_id: &str,
+        target_index: usize,
+    ) -> bool {
+        let Some(dst_zone_idx) = self.zones.iter().position(|z| z.id == target_zone_id) else {
+            return false;
+        };
+
+        let mut adjusted_index = target_index;
+        let mut found = false;
+        for (zi, z) in self.zones.iter_mut().enumerate() {
+            if let Some(pos) = z.item_keys.iter().position(|k| k == item_key) {
+                z.item_keys.remove(pos);
+                if zi == dst_zone_idx && pos < adjusted_index {
+                    adjusted_index = adjusted_index.saturating_sub(1);
+                }
+                found = true;
+                break;
+            }
+        }
+        if !found {
+            return false;
+        }
+
+        let dst_items = &mut self.zones[dst_zone_idx].item_keys;
+        let clamped = adjusted_index.min(dst_items.len());
+        dst_items.insert(clamped, item_key.to_string());
+        true
+    }
+
+    pub fn all_ordered_keys(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        for z in &self.zones {
+            for k in &z.item_keys {
+                out.push(k.clone());
+            }
+        }
+        out
+    }
+
+    pub fn sort_zone_by_name(
+        &mut self,
+        zone_id: &str,
+        name_lookup: &std::collections::HashMap<String, String>,
+    ) -> bool {
+        let Some(z) = self.zones.iter_mut().find(|z| z.id == zone_id) else {
+            return false;
+        };
+        z.item_keys.sort_by(|a, b| {
+            let la = name_lookup.get(a).map(|s| s.to_lowercase()).unwrap_or_else(|| a.to_lowercase());
+            let lb = name_lookup.get(b).map(|s| s.to_lowercase()).unwrap_or_else(|| b.to_lowercase());
+            la.cmp(&lb)
+        });
+        true
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppSettings {
@@ -585,6 +970,7 @@ pub struct AppSettings {
     pub ui_dark_mode: bool,
     pub dismissed_install_prompt: bool,
     pub last_applied_shortcut_arrow: Option<ShortcutArrowConfig>,
+    pub icon_drawer: IconDrawerConfig,
 }
 
 impl Default for AppSettings {
@@ -598,6 +984,7 @@ impl Default for AppSettings {
             ui_dark_mode: false,
             dismissed_install_prompt: false,
             last_applied_shortcut_arrow: None,
+            icon_drawer: IconDrawerConfig::default(),
         }
     }
 }
