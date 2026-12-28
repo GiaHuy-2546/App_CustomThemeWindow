@@ -5,7 +5,7 @@ use egui::{Color32, ColorImage, Pos2, Rect, Rounding, Sense, Stroke, TextureHand
 use image::RgbaImage;
 
 use crate::image_proc::perf_hud::render_perf_hud_rgba;
-use crate::image_proc::video::{extract_video_thumbnail, find_ffmpeg};
+use crate::image_proc::video::extract_video_thumbnail_auto;
 use crate::image_proc::{
     apply_color_adjust, apply_rounded_rect_and_border, fit_image_to_canvas, load_static_image,
     render_gradient_canvas, render_icon_frame, render_shortcut_badge_rgba,
@@ -113,10 +113,8 @@ impl MediaPreviewCache {
                 }
             }
             if is_video {
-                if let Some(ff) = find_ffmpeg(ffmpeg_custom) {
-                    if let Ok(thumb) = extract_video_thumbnail(&ff, path, 640, 360) {
-                        *cached_static = Some(thumb);
-                    }
+                if let Ok(thumb) = extract_video_thumbnail_auto(ffmpeg_custom, path, 640, 360) {
+                    *cached_static = Some(thumb);
                 }
                 return;
             }

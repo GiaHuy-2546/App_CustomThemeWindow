@@ -1,3 +1,4 @@
+pub mod mf_video;
 pub mod perf_hud;
 pub mod showcase;
 pub mod video;

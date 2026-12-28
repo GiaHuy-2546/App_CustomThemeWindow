@@ -313,15 +313,7 @@ impl TaskbarEngine {
         }
 
         let ffmpeg_bin = if style_active && cfg.style == TaskbarStyleMode::Video {
-            match find_ffmpeg(ffmpeg_custom) {
-                Some(p) => Some(p),
-                None => {
-                    return Err(
-                        "Cần FFmpeg để phát Video nền cho Taskbar (không tìm thấy ffmpeg.exe)."
-                            .to_string(),
-                    );
-                }
-            }
+            find_ffmpeg(ffmpeg_custom)
         } else {
             None
         };
@@ -642,11 +634,9 @@ fn run_taskbar_loop(
 
                     if cfg.style == TaskbarStyleMode::Video {
                         if video_stream.is_none() {
-                            if let (Some(ff), Some(mp)) =
-                                (ffmpeg_bin.as_ref(), cfg.media_path.as_deref())
-                            {
-                                video_stream = VideoFrameStream::spawn(
-                                    ff,
+                            if let Some(mp) = cfg.media_path.as_deref() {
+                                video_stream = VideoFrameStream::open_auto(
+                                    ffmpeg_bin.as_deref(),
                                     Path::new(mp),
                                     draw_w,
                                     draw_h,
@@ -662,13 +652,15 @@ fn run_taskbar_loop(
                         if !is_paused_now {
                             if let Some(ref mut vs) = video_stream {
                                 if let Some(mut frame) = vs.read_next_frame() {
-                                    let post_adj = crate::theme::ColorAdjust {
-                                        tint_color: cfg.adjust.tint_color,
-                                        tint_strength: cfg.adjust.tint_strength,
-                                        opacity: cfg.adjust.opacity,
-                                        ..Default::default()
-                                    };
-                                    apply_color_adjust(&mut frame, &post_adj);
+                                    if vs.is_ffmpeg() {
+                                        let post_adj = crate::theme::ColorAdjust {
+                                            tint_color: cfg.adjust.tint_color,
+                                            tint_strength: cfg.adjust.tint_strength,
+                                            opacity: cfg.adjust.opacity,
+                                            ..Default::default()
+                                        };
+                                        apply_color_adjust(&mut frame, &post_adj);
+                                    }
                                     apply_rounded_rect_and_border(
                                         &mut frame,
                                         cfg.corner_radius,

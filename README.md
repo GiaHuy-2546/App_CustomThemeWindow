@@ -79,9 +79,10 @@ Mọi thứ (giao diện, công cụ áp dụng theme, bộ cài đặt và gỡ
 
 ---
 
-## Ghi chú về nền Video (FFmpeg)
-- Ảnh tĩnh, Gradient, Acrylic/Blur, Thanh Hiệu năng, Khung Icon và Ảnh động GIF hoạt động **100% độc lập ngay trong file `.exe`**, không cần cài thêm gì.
-- Riêng tính năng dùng **Video MP4/WEBM/MKV** làm nền cần có `ffmpeg.exe` (cài nhanh qua `winget install Gyan.FFmpeg` hoặc chọn đường dẫn trong mục *Cài đặt & Hệ thống*).
+## Phát nền Video không cần cài thêm phần mềm
+- Ứng dụng tích hợp trực tiếp **Windows 11 Media Foundation** ngay trong `Win11ThemeStudio.exe`: phát mượt **Video MP4 (H.264), MOV, WMV, AVI** làm nền Desktop và nền Taskbar **ngay lập tức mà không cần tải hay cài FFmpeg**.
+- Ảnh tĩnh, Gradient, Acrylic/Blur, Thanh Hiệu năng, Khung Icon và Ảnh động GIF cũng hoạt động **100% độc lập trong 1 file `.exe`**.
+- *(Tùy chọn)* Nếu bạn dùng các định dạng đặc thù như `.mkv` hoặc `.webm`, ứng dụng sẽ tự động tận dụng `ffmpeg.exe` nếu máy có sẵn.
 
 ---
 

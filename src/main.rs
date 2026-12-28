@@ -342,5 +342,59 @@ mod tests {
             assert!(img.width() >= 100 && img.height() == 36);
         }
     }
+
+    #[test]
+    fn test_windows_media_foundation_mp4_decode() {
+        use crate::image_proc::mf_video::{extract_thumbnail_mf, MfVideoReader};
+        use crate::theme::{ColorAdjust, FitMode};
+
+        // Generate a tiny real H.264 MP4 sample to verify pure Windows Media Foundation decoding
+        let Some(ff) = crate::image_proc::video::find_ffmpeg(None) else {
+            return;
+        };
+        let tmp_mp4 = std::env::temp_dir().join(format!("win11_mf_test_{}.mp4", uuid::Uuid::new_v4()));
+        let status = std::process::Command::new(ff)
+            .args([
+                "-y",
+                "-loglevel",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "color=c=0x3366CC:s=160x90:d=0.4:r=15",
+                "-c:v",
+                "libx264",
+                "-pix_fmt",
+                "yuv420p",
+                &tmp_mp4.to_string_lossy(),
+            ])
+            .status()
+            .expect("generate sample mp4");
+        assert!(status.success(), "sample mp4 generation failed");
+
+        // 1. Decode 10 frames (including seamless loop past 0.4s!) via pure Windows Media Foundation
+        let mut reader = MfVideoReader::open(
+            &tmp_mp4,
+            160,
+            90,
+            FitMode::Fill,
+            1.0,
+            ColorAdjust::default(),
+        )
+        .expect("MfVideoReader should open MP4 natively");
+
+        for _ in 0..10 {
+            let frame = reader.read_next_frame().expect("frame should decode & loop");
+            assert_eq!(frame.dimensions(), (160, 90));
+            let center = frame.get_pixel(80, 45);
+            assert!(center[2] > 120, "expected blue channel > 120, got {:?}", center);
+        }
+
+        // 2. Test thumbnail extraction via pure Media Foundation
+        let thumb = extract_thumbnail_mf(&tmp_mp4, 160, 90).expect("MF thumbnail");
+        assert_eq!(thumb.dimensions(), (160, 90));
+
+        let _ = std::fs::remove_file(&tmp_mp4);
+    }
 }
 

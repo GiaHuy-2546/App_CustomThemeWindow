@@ -393,17 +393,9 @@ impl DesktopEngine {
             return Ok("Đã áp dụng ảnh nền tĩnh".to_string());
         }
 
-        // Check FFmpeg if video wallpaper requested
+        // Optional FFmpeg fallback (Windows Media Foundation works natively without FFmpeg!)
         let ffmpeg_bin = if wallpaper_active && wallpaper.source == WallpaperSource::Video {
-            match find_ffmpeg(ffmpeg_custom) {
-                Some(p) => Some(p),
-                None => {
-                    return Err(
-                        "Cần FFmpeg để phát Video nền (không tìm thấy ffmpeg.exe). Hãy cài FFmpeg hoặc chọn đường dẫn trong Cài đặt."
-                            .to_string(),
-                    );
-                }
-            }
+            find_ffmpeg(ffmpeg_custom)
         } else {
             None
         };
@@ -504,9 +496,9 @@ fn run_live_desktop_loop(
     };
 
     let mut video_stream = if wp_active && wp_cfg.source == WallpaperSource::Video {
-        if let (Some(ff), Some(mp)) = (ffmpeg_bin.as_ref(), wp_cfg.media_path.as_deref()) {
-            VideoFrameStream::spawn(
-                ff,
+        if let Some(mp) = wp_cfg.media_path.as_deref() {
+            VideoFrameStream::open_auto(
+                ffmpeg_bin.as_deref(),
                 Path::new(mp),
                 width,
                 height,
@@ -718,7 +710,9 @@ fn run_live_desktop_loop(
             if !is_paused_now {
                 if let Some(ref mut vs) = video_stream {
                     if let Some(mut frame) = vs.read_next_frame() {
-                        if wp_cfg.adjust.tint_strength > 0.001 || wp_cfg.adjust.opacity < 0.999 {
+                        if vs.is_ffmpeg()
+                            && (wp_cfg.adjust.tint_strength > 0.001 || wp_cfg.adjust.opacity < 0.999)
+                        {
                             let tint_only = crate::theme::ColorAdjust {
                                 tint_color: wp_cfg.adjust.tint_color,
                                 tint_strength: wp_cfg.adjust.tint_strength,

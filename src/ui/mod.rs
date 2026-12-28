@@ -104,8 +104,8 @@ impl StudioApp {
             .unwrap_or_default();
 
         let ff_status = match find_ffmpeg(manager.settings.ffmpeg_path.as_deref()) {
-            Some(p) => format!("Đã nhận diện FFmpeg: {}", p.display()),
-            None => "Chưa cài FFmpeg (chỉ cần khi dùng Video nền MP4/WEBM)".to_string(),
+            Some(p) => format!("Windows Media Foundation (tích hợp sẵn) + FFmpeg dự phòng: {}", p.display()),
+            None => "Windows Media Foundation (tích hợp sẵn cho MP4/MOV/WMV — không cần FFmpeg)".to_string(),
         };
 
         // Offer friendly one-click installation when user runs standalone EXE for the first time
@@ -832,8 +832,13 @@ impl StudioApp {
             ui.add_space(10.0);
             ui.separator();
             ui.add_space(8.0);
-            ui.label(RichText::new("FFmpeg (Tùy chọn — chỉ cần khi dùng nền Video)").strong());
+            ui.label(RichText::new("Bộ giải mã Video (Windows 11 Media Foundation tích hợp sẵn)").strong());
             ui.label(RichText::new(&self.cached_ffmpeg_status).size(12.5).color(subtle_text(dark)));
+            ui.label(
+                RichText::new("Tùy chọn FFmpeg bên dưới chỉ dùng làm phương án phụ nếu bạn mở định dạng MKV/WebM.")
+                    .size(11.5)
+                    .color(subtle_text(dark)),
+            );
             ui.add_space(4.0);
             ui.horizontal(|ui| {
                 let mut path_str = self
