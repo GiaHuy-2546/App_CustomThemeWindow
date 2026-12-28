@@ -58,6 +58,52 @@ pub fn subtle_text(dark: bool) -> Color32 {
     }
 }
 
+/// Clean Windows 11 / iOS-style pill toggle switch (unmistakable ON / OFF visual state).
+pub fn toggle_switch(ui: &mut egui::Ui, on: &mut bool) -> egui::Response {
+    let desired_size = egui::vec2(40.0, 22.0);
+    let (rect, mut response) = ui.allocate_exact_size(desired_size, egui::Sense::click());
+    if response.clicked() {
+        *on = !*on;
+        response.mark_changed();
+    }
+    let dark = ui.visuals().dark_mode;
+    let t = ui.ctx().animate_bool(response.id, *on);
+    let off_bg = if dark {
+        Color32::from_rgb(66, 74, 88)
+    } else {
+        Color32::from_rgb(202, 210, 222)
+    };
+    let on_bg = accent_blue(dark);
+    let bg = Color32::from_rgb(
+        (off_bg.r() as f32 + (on_bg.r() as f32 - off_bg.r() as f32) * t) as u8,
+        (off_bg.g() as f32 + (on_bg.g() as f32 - off_bg.g() as f32) * t) as u8,
+        (off_bg.b() as f32 + (on_bg.b() as f32 - off_bg.b() as f32) * t) as u8,
+    );
+    let radius = rect.height() * 0.5;
+    ui.painter().rect_filled(rect, Rounding::same(radius), bg);
+    let knob_x = egui::lerp(rect.left() + radius..=rect.right() - radius, t);
+    ui.painter().circle_filled(
+        egui::pos2(knob_x, rect.center().y),
+        radius - 3.0,
+        Color32::WHITE,
+    );
+    response
+}
+
+/// Labeled horizontal row with an unmistakable toggle switch right-aligned.
+pub fn toggle_row(ui: &mut egui::Ui, label: &str, on: &mut bool) -> bool {
+    let mut changed = false;
+    ui.horizontal(|ui| {
+        ui.label(RichText::new(label).size(13.0));
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if toggle_switch(ui, on).changed() {
+                changed = true;
+            }
+        });
+    });
+    changed
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum NavTab {
     Themes,
@@ -379,13 +425,37 @@ impl eframe::App for StudioApp {
                         }
 
                         ui.add_space(10.0);
-                        ui.separator();
-                        ui.add_space(4.0);
-                        ui.label(
-                            RichText::new(format!("Đang sửa: {}", self.draft.name))
-                                .size(12.0)
-                                .color(subtle_text(dark)),
-                        );
+                        ui.vertical(|ui| {
+                            ui.separator();
+                            ui.add_space(6.0);
+                            ui.label(
+                                RichText::new("Bật / tắt nhanh tính năng")
+                                    .size(11.5)
+                                    .strong()
+                                    .color(subtle_text(dark)),
+                            );
+                            ui.add_space(2.0);
+                            toggle_row(ui, "Nền Desktop", &mut self.draft.wallpaper.enabled);
+                            toggle_row(ui, "Khung Icon", &mut self.draft.icon_frame.enabled);
+                            let mut drawer_on = self.manager.settings.icon_drawer.enabled;
+                            if toggle_row(ui, "Ngăn kéo Icon", &mut drawer_on) {
+                                self.manager.settings.icon_drawer.enabled = drawer_on;
+                                let _ = self.manager.save_settings();
+                                if is_daemon_running() {
+                                    let _ = reload_daemon_drawer();
+                                } else if drawer_on {
+                                    let _ = spawn_background_daemon();
+                                } else {
+                                    let _ = crate::win32::desktop_snapshot::set_real_desktop_icons_visible(true);
+                                }
+                            }
+                            ui.add_space(4.0);
+                            ui.label(
+                                RichText::new(format!("Đang sửa: {}", self.draft.name))
+                                    .size(11.5)
+                                    .color(subtle_text(dark)),
+                            );
+                        });
                     });
                 });
             });

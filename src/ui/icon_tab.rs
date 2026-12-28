@@ -5,7 +5,7 @@ use crate::ui::preview::{
     color_edit_rgba, draw_icon_frame_live_preview, draw_preview_toolbar, ui_color_adjust,
     MediaPreviewCache,
 };
-use crate::ui::{card_frame, subtle_text};
+use crate::ui::{accent_blue, card_frame, subtle_text, toggle_switch};
 
 pub struct IconTabAction {
     pub apply_shortcut_arrow: bool,
@@ -24,11 +24,28 @@ pub fn show_icon_tab(
     };
     let dark = ui.visuals().dark_mode;
 
-    ui.label(RichText::new("Khung Icon & Mũi tên Shortcut").size(22.0).strong());
-    ui.label(
-        RichText::new("Thêm khung nền khớp với 3 kích thước icon của Windows 11 (Nhỏ / Vừa / Lớn) và ẩn/chỉnh sửa mũi tên shortcut.")
-            .color(subtle_text(dark)),
-    );
+    ui.horizontal(|ui| {
+        ui.vertical(|ui| {
+            ui.label(RichText::new("Khung Icon & Mũi tên Shortcut").size(22.0).strong());
+            ui.label(
+                RichText::new("Thêm khung nền khớp với 3 kích thước icon của Windows 11 và ẩn/chỉnh sửa mũi tên shortcut.")
+                    .color(subtle_text(dark)),
+            );
+        });
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            toggle_switch(ui, &mut theme.icon_frame.enabled);
+            ui.label(
+                RichText::new(if theme.icon_frame.enabled { "Khung BẬT" } else { "Khung TẮT" })
+                    .size(12.5)
+                    .strong()
+                    .color(if theme.icon_frame.enabled {
+                        accent_blue(dark)
+                    } else {
+                        subtle_text(dark)
+                    }),
+            );
+        });
+    });
     ui.add_space(14.0);
 
     // Live 1:1 Interactive Preview Card using real desktop icons & exact size presets!
@@ -57,8 +74,6 @@ pub fn show_icon_tab(
     card_frame(ui).show(ui, |ui| {
         let ic = &mut theme.icon_frame;
         ui.label(RichText::new("1. Khung nền cho Icon Desktop").size(15.5).strong());
-        ui.add_space(6.0);
-        ui.checkbox(&mut ic.enabled, "Bật khung icon trên màn hình Desktop");
         ui.add_space(8.0);
 
         ui.add_enabled_ui(ic.enabled, |ui| {

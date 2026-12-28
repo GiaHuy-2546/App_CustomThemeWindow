@@ -1266,6 +1266,7 @@ pub fn launch_real_desktop_item(item: &RealDesktopItem) -> Result<(), String> {
 }
 
 /// Open Windows Explorer highlighting the real file/shortcut on disk.
+#[allow(dead_code)]
 pub fn open_item_location(item: &RealDesktopItem) {
     if let Some(ref p) = item.file_path {
         let _ = std::process::Command::new("explorer.exe")

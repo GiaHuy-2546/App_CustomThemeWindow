@@ -4,10 +4,10 @@ use egui::{Color32, Pos2, Rect, RichText, Rounding, Sense, Stroke, Ui, Vec2};
 
 use crate::theme::{
     DrawerEdgePosition, DrawerHandleShape, DrawerOrientation, DrawerPanelPlacement,
-    IconDrawerConfig, ThemeProfile,
+    DrawerStylePreset, IconDrawerConfig, ThemeProfile,
 };
 use crate::ui::preview::{color_edit_rgba, MediaPreviewCache};
-use crate::ui::{accent_blue, card_frame, subtle_text};
+use crate::ui::{accent_blue, card_frame, subtle_text, toggle_row, toggle_switch};
 use crate::win32::desktop_snapshot::are_real_desktop_icons_visible;
 
 pub struct DrawerTabAction {
@@ -48,9 +48,9 @@ fn c32(rgba: [u8; 4]) -> Color32 {
     Color32::from_rgba_unmultiplied(rgba[0], rgba[1], rgba[2], rgba[3])
 }
 
-/// Draw a live miniature 16:9 preview showing the user's real wallpaper, the edge handle at the
-/// exact chosen edge/corner & shape, the frosted overlay layout (horizontal/vertical zones),
-/// divider lines, and the user's real desktop icons evenly aligned inside!
+/// Draw a live miniature 16:9 preview showing the user's real wallpaper, the edge handle,
+/// the colorless frosted glass overlay panel, horizontal/vertical zones, AND the user's
+/// **ACTUAL real desktop icons** (with optional theme Icon Frame behind them)!
 fn draw_drawer_live_preview(
     ui: &mut Ui,
     cache: &mut MediaPreviewCache,
@@ -73,11 +73,18 @@ fn draw_drawer_live_preview(
         painter.image(wp_tid, rect, uv, Color32::WHITE);
     }
 
+    let preview_sz = cache.active_preview_icon_size();
+    let if_tex = if cfg.use_theme_icon_frame && theme.icon_frame.enabled {
+        cache.update_icon_frame_texture(ui.ctx(), &theme.icon_frame, preview_sz)
+    } else {
+        None
+    };
+
     let tb_h = (h * 0.055).clamp(12.0, 22.0);
     let work_rect = Rect::from_min_max(rect.min, Pos2::new(rect.right(), rect.bottom() - tb_h));
     let scale = w / screen_w;
 
-    // 1. Compute Handle Preview Rect
+    // 1. Handle preview
     let along = (cfg.handle_width as f32 * scale * 1.15).clamp(26.0, 110.0);
     let thick = (cfg.handle_thickness as f32 * scale * 1.25).clamp(7.0, 20.0);
     let pad_c = 8.0;
@@ -113,7 +120,6 @@ fn draw_drawer_live_preview(
         Rect::from_min_size(Pos2::new(x0, y0), Vec2::new(along, thick))
     };
 
-    // Draw Handle Shape
     let h_fill = c32(cfg.handle_color);
     let h_border = Stroke::new(1.0_f32, c32(cfg.handle_border_color));
     match cfg.handle_shape {
@@ -166,7 +172,7 @@ fn draw_drawer_live_preview(
         }
     }
 
-    // 2. Compute Frosted Overlay Panel Preview Rect
+    // 2. Frosted glass panel preview
     let pw = work_rect.width() * cfg.panel_width_pct.clamp(0.35, 0.96);
     let ph = work_rect.height() * cfg.panel_height_pct.clamp(0.35, 0.94);
     let mut panel_center = match cfg.placement {
@@ -176,13 +182,19 @@ fn draw_drawer_live_preview(
             match cfg.edge_position {
                 DrawerEdgePosition::TopCenter
                 | DrawerEdgePosition::TopLeft
-                | DrawerEdgePosition::TopRight => Pos2::new(hc.x, handle_rect.bottom() + 6.0 + ph * 0.5),
+                | DrawerEdgePosition::TopRight => {
+                    Pos2::new(hc.x, handle_rect.bottom() + 6.0 + ph * 0.5)
+                }
                 DrawerEdgePosition::BottomCenter
                 | DrawerEdgePosition::BottomLeft
-                | DrawerEdgePosition::BottomRight => Pos2::new(hc.x, handle_rect.top() - 6.0 - ph * 0.5),
+                | DrawerEdgePosition::BottomRight => {
+                    Pos2::new(hc.x, handle_rect.top() - 6.0 - ph * 0.5)
+                }
                 DrawerEdgePosition::LeftCenter
                 | DrawerEdgePosition::LeftTop
-                | DrawerEdgePosition::LeftBottom => Pos2::new(handle_rect.right() + 6.0 + pw * 0.5, hc.y),
+                | DrawerEdgePosition::LeftBottom => {
+                    Pos2::new(handle_rect.right() + 6.0 + pw * 0.5, hc.y)
+                }
                 _ => Pos2::new(handle_rect.left() - 6.0 - pw * 0.5, hc.y),
             }
         }
@@ -195,39 +207,37 @@ fn draw_drawer_live_preview(
         .clamp(work_rect.top() + ph * 0.5 + 4.0, work_rect.bottom() - ph * 0.5 - 4.0);
 
     let panel_rect = Rect::from_center_size(panel_center, Vec2::new(pw, ph));
-    let panel_rad = (cfg.panel_corner_radius * scale * 1.1).clamp(6.0, 26.0);
-    painter.rect_filled(panel_rect, Rounding::same(panel_rad), c32(cfg.panel_color));
+    let panel_rad = (cfg.panel_corner_radius * scale * 1.1).clamp(6.0, 22.0);
+    // Subtle translucent frosted tint visual simulation inside egui
+    let mut sim_fill = cfg.panel_color;
+    if cfg.glass_blur_enabled && sim_fill[3] < 80 {
+        sim_fill[3] = 74;
+    }
+    painter.rect_filled(panel_rect, Rounding::same(panel_rad), c32(sim_fill));
     painter.rect_stroke(
         panel_rect,
         Rounding::same(panel_rad),
         Stroke::new(1.2_f32, c32(cfg.panel_border_color)),
     );
 
-    // 3. Draw Zones + Divider Lines + Mini Real Icons inside Panel
+    // 3. Draw zones + real desktop icons (from MediaPreviewCache!)
     let inner = panel_rect.shrink2(Vec2::new(14.0, 12.0));
     let zones_to_show = if cfg.zones.is_empty() {
-        vec![("Vùng 1", 4usize), ("Vùng 2", 3usize)]
+        vec![("Ứng dụng chính", cache.desktop_snap.icons.len().min(8))]
     } else {
         cfg.zones
             .iter()
             .take(5)
-            .map(|z| (z.name.as_str(), z.item_keys.len().max(0)))
+            .map(|z| (z.name.as_str(), z.item_keys.len()))
             .collect()
     };
 
     let n = zones_to_show.len().max(1);
     let div_col = c32(cfg.divider_color);
     let hdr_col = c32(cfg.header_text_color);
-    let icon_side = (cfg.icon_size_px as f32 * scale * 1.05).clamp(11.0, 24.0);
-    let cell_gap = (icon_side * 1.45).max(16.0);
+    let icon_side = (cfg.icon_size_px as f32 * scale * 1.05).clamp(12.0, 26.0);
+    let cell_gap = (icon_side * 1.6).max(20.0);
     let mut icon_cursor = 0usize;
-
-    let palette = [
-        Color32::from_rgb(66, 134, 210),
-        Color32::from_rgb(82, 162, 132),
-        Color32::from_rgb(132, 114, 198),
-        Color32::from_rgb(206, 134, 88),
-    ];
 
     let panel_clip = ui.painter_at(panel_rect);
 
@@ -247,6 +257,13 @@ fn draw_drawer_live_preview(
         };
 
         panel_clip.text(
+            Pos2::new(zrect.left() + 5.0, zrect.top() + 3.0),
+            egui::Align2::LEFT_TOP,
+            *zname,
+            egui::FontId::proportional(9.5),
+            Color32::from_black_alpha(130),
+        );
+        panel_clip.text(
             Pos2::new(zrect.left() + 4.0, zrect.top() + 2.0),
             egui::Align2::LEFT_TOP,
             *zname,
@@ -259,17 +276,35 @@ fn draw_drawer_live_preview(
         for ii in 0..show_cnt {
             let r = ii / cols;
             let c = ii % cols;
-            let cx = zrect.left() + 12.0 + c as f32 * cell_gap + icon_side * 0.3;
-            let cy = zrect.top() + 18.0 + r as f32 * (icon_side + 9.0) + icon_side * 0.5;
+            let cx = zrect.left() + 14.0 + c as f32 * cell_gap + icon_side * 0.3;
+            let cy = zrect.top() + 20.0 + r as f32 * (icon_side + 10.0) + icon_side * 0.5;
             if cy + icon_side * 0.5 > zrect.bottom() - 2.0 {
                 break;
             }
             let ic_r = Rect::from_center_size(Pos2::new(cx, cy), Vec2::splat(icon_side));
-            panel_clip.rect_filled(
-                ic_r,
-                Rounding::same(icon_side * 0.22),
-                palette[icon_cursor % palette.len()],
-            );
+
+            if let Some((fid, _)) = if_tex {
+                let fr = Rect::from_center_size(Pos2::new(cx, cy), Vec2::splat(icon_side * 1.3));
+                panel_clip.image(fid, fr, uv, Color32::WHITE);
+            }
+
+            let real_tex = if !cache.desktop_icon_textures.is_empty() {
+                cache
+                    .desktop_icon_textures
+                    .get(icon_cursor % cache.desktop_icon_textures.len())
+                    .and_then(|o| o.as_ref().map(|t| t.id()))
+            } else {
+                None
+            };
+            if let Some(tid) = real_tex {
+                panel_clip.image(tid, ic_r, uv, Color32::WHITE);
+            } else {
+                panel_clip.rect_filled(
+                    ic_r,
+                    Rounding::same(icon_side * 0.22),
+                    Color32::from_rgb(84, 132, 198),
+                );
+            }
             icon_cursor += 1;
         }
 
@@ -294,7 +329,7 @@ fn draw_drawer_live_preview(
         }
     }
 
-    // Mini taskbar silhouette at bottom
+    // Taskbar silhouette
     let tb_rect = Rect::from_min_max(Pos2::new(rect.left(), rect.bottom() - tb_h), rect.max);
     painter.rect_filled(tb_rect, Rounding::ZERO, Color32::from_black_alpha(110));
     let pill = Rect::from_center_size(tb_rect.center(), Vec2::new(w * 0.2, tb_h * 0.45));
@@ -326,7 +361,6 @@ pub fn show_drawer_tab(
     let dark = ui.visuals().dark_mode;
     let primary = accent_blue(dark);
 
-    // Reconcile once with live desktop icons so Studio zone list shows real counts right away
     if !ui_state.reconciled_once {
         ui_state.reconciled_once = true;
         let items = crate::win32::desktop_snapshot::enumerate_real_desktop_items(48);
@@ -336,19 +370,33 @@ pub fn show_drawer_tab(
         }
     }
 
-    ui.label(RichText::new("Ngăn kéo Icon (Ẩn / Hiện như điện thoại)").size(22.0).strong());
-    ui.label(
-        RichText::new(
-            "Ẩn icon thật ngoài Desktop và mở gọn trong 1 vùng layout mờ từ nút rìa màn hình — hỗ trợ kéo thả giữa các vùng, sửa tên/gộp vùng, bố cục Ngang/Dọc và tốn ~0% CPU khi chờ.",
-        )
-        .color(subtle_text(dark)),
-    );
+    // Header with unmistakable ON/OFF toggle switch
+    ui.horizontal(|ui| {
+        ui.vertical(|ui| {
+            ui.label(RichText::new("Ngăn kéo Icon").size(22.0).strong());
+            ui.label(
+                RichText::new("Ẩn icon thật vào nút rìa kính mờ không màu — mượt 120 FPS, chỉ hiện ở Desktop, chuột phải giống hệt Windows.")
+                    .color(subtle_text(dark)),
+            );
+        });
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if toggle_switch(ui, &mut cfg.enabled).changed() {
+                act.save_and_reload = true;
+            }
+            ui.label(
+                RichText::new(if cfg.enabled { "Đang BẬT" } else { "Đang TẮT" })
+                    .size(12.5)
+                    .strong()
+                    .color(if cfg.enabled { primary } else { subtle_text(dark) }),
+            );
+        });
+    });
     ui.add_space(14.0);
 
-    // Live Preview & Quick Controls Card
+    // Live Preview Card
     card_frame(ui).show(ui, |ui| {
         ui.horizontal(|ui| {
-            ui.label(RichText::new("Xem trước bố cục Ngăn kéo & Nút rìa").size(14.5).strong());
+            ui.label(RichText::new("Xem trước trực tiếp (dùng icon thật trên máy)").size(14.5).strong());
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let real_vis = are_real_desktop_icons_visible();
                 ui.label(
@@ -370,28 +418,28 @@ pub fn show_drawer_tab(
             if ui
                 .add(
                     egui::Button::new(
-                        RichText::new("Lưu & Áp dụng Ngăn kéo")
+                        RichText::new("Áp dụng thay đổi")
                             .strong()
                             .color(Color32::WHITE),
                     )
                     .fill(primary)
                     .stroke(Stroke::NONE)
                     .rounding(Rounding::same(7.0))
-                    .min_size(Vec2::new(175.0, 34.0)),
+                    .min_size(Vec2::new(145.0, 34.0)),
                 )
                 .clicked()
             {
                 act.save_and_reload = true;
             }
-            if ui.button("Mở / Đóng Ngăn kéo thử ngay").clicked() {
+            if ui.button("Mở / Đóng Ngăn kéo thử").clicked() {
                 act.toggle_open_now = true;
             }
             let real_vis = are_real_desktop_icons_visible();
             if ui
                 .button(if real_vis {
-                    "Ẩn icon Desktop thật ngay"
+                    "Ẩn icon Desktop thật"
                 } else {
-                    "Hiện lại icon Desktop thật"
+                    "Hiện icon Desktop thật"
                 })
                 .clicked()
             {
@@ -402,89 +450,179 @@ pub fn show_drawer_tab(
 
     ui.add_space(14.0);
 
-    // Card 1: Enable & Edge Handle Button
+    // Card 1: Quick intuitive toggles & Visual Style Presets (replaces cluttered color pickers!)
     card_frame(ui).show(ui, |ui| {
-        ui.label(RichText::new("1. Nút bấm mờ ở rìa màn hình").size(15.5).strong());
-        ui.add_space(6.0);
-        ui.checkbox(
-            &mut cfg.enabled,
-            "Bật Ngăn kéo Icon ở rìa màn hình (chạy siêu nhẹ ở tiến trình nền)",
-        );
-        ui.checkbox(
-            &mut cfg.hide_real_desktop_icons,
-            "Tự động ẩn icon thật ngoài Desktop khi bật Ngăn kéo (vẫn giữ nguyên file thật)",
-        );
+        ui.label(RichText::new("1. Phong cách kính mờ & Hiển thị").size(15.5).strong());
         ui.add_space(8.0);
 
-        ui.add_enabled_ui(cfg.enabled, |ui| {
-            egui::Grid::new("drawer_handle_grid")
-                .num_columns(2)
-                .spacing([14.0, 8.0])
-                .show(ui, |ui| {
-                    ui.label("Vị trí ở rìa / góc:");
-                    egui::ComboBox::from_id_salt("drawer_edge_pos")
-                        .selected_text(cfg.edge_position.label())
-                        .width(240.0)
-                        .show_ui(ui, |ui| {
-                            for p in DrawerEdgePosition::ALL {
-                                ui.selectable_value(&mut cfg.edge_position, p, p.label());
-                            }
+        toggle_row(
+            ui,
+            "Ẩn icon thật trên Desktop khi bật Ngăn kéo",
+            &mut cfg.hide_real_desktop_icons,
+        );
+        toggle_row(
+            ui,
+            "Áp dụng khung Icon của Theme cho icon trong Ngăn kéo",
+            &mut cfg.use_theme_icon_frame,
+        );
+        toggle_row(
+            ui,
+            "Luôn nổi trên tất cả ứng dụng (tắt = chỉ hiện ở Desktop)",
+            &mut cfg.handle_always_on_top,
+        );
+        toggle_row(
+            ui,
+            "Làm mờ kính phần cứng Windows 11 (trong suốt không màu)",
+            &mut cfg.glass_blur_enabled,
+        );
+
+        ui.add_space(10.0);
+        ui.label(RichText::new("Chọn nhanh kiểu màu (1 chạm):").strong());
+        ui.add_space(4.0);
+        ui.horizontal_wrapped(|ui| {
+            let swatches = [
+                (DrawerStylePreset::GlassClear, Color32::from_rgba_unmultiplied(210, 224, 240, 120)),
+                (DrawerStylePreset::SoftLight, Color32::from_rgb(245, 248, 252)),
+                (DrawerStylePreset::SoftDark, Color32::from_rgb(38, 46, 58)),
+                (DrawerStylePreset::WarmCream, Color32::from_rgb(252, 242, 214)),
+            ];
+            for (preset, swatch_col) in swatches {
+                let selected = cfg.style_preset == preset;
+                let frame = egui::Frame::none()
+                    .fill(if selected {
+                        if dark {
+                            Color32::from_rgb(48, 60, 78)
+                        } else {
+                            Color32::from_rgb(232, 242, 254)
+                        }
+                    } else if dark {
+                        Color32::from_rgb(42, 48, 58)
+                    } else {
+                        Color32::from_rgb(246, 248, 251)
+                    })
+                    .stroke(Stroke::new(
+                        if selected { 1.8_f32 } else { 1.0_f32 },
+                        if selected {
+                            primary
+                        } else if dark {
+                            Color32::from_rgb(60, 68, 82)
+                        } else {
+                            Color32::from_rgb(218, 224, 234)
+                        },
+                    ))
+                    .rounding(Rounding::same(8.0))
+                    .inner_margin(egui::Margin::symmetric(10.0, 6.0));
+                let resp = frame
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            let (sr, _) = ui.allocate_exact_size(Vec2::splat(16.0), Sense::hover());
+                            ui.painter().rect_filled(sr, Rounding::same(4.0), swatch_col);
+                            ui.painter().rect_stroke(
+                                sr,
+                                Rounding::same(4.0),
+                                Stroke::new(1.0_f32, Color32::from_black_alpha(40)),
+                            );
+                            ui.label(RichText::new(preset.label()).size(12.5));
                         });
-                    ui.end_row();
-
-                    ui.label("Hình dáng nút:");
-                    egui::ComboBox::from_id_salt("drawer_handle_shape")
-                        .selected_text(cfg.handle_shape.label())
-                        .width(240.0)
-                        .show_ui(ui, |ui| {
-                            for s in DrawerHandleShape::ALL {
-                                ui.selectable_value(&mut cfg.handle_shape, s, s.label());
-                            }
-                        });
-                    ui.end_row();
-
-                    ui.label("Độ dài nút dọc rìa:");
-                    ui.add(egui::Slider::new(&mut cfg.handle_width, 56..=320).suffix(" px"));
-                    ui.end_row();
-
-                    ui.label("Độ dày nhô ra:");
-                    ui.add(egui::Slider::new(&mut cfg.handle_thickness, 12..=52).suffix(" px"));
-                    ui.end_row();
-
-                    ui.label("Dịch vị trí dọc rìa:");
-                    ui.add(egui::Slider::new(&mut cfg.handle_edge_offset, -400..=400).suffix(" px"));
-                    ui.end_row();
-
-                    ui.label("Bo góc nút:");
-                    ui.add(egui::Slider::new(&mut cfg.handle_corner_radius, 0.0..=24.0).suffix(" px"));
-                    ui.end_row();
-                });
-
-            ui.add_space(6.0);
-            ui.horizontal_wrapped(|ui| {
-                color_edit_rgba(ui, "Màu nút rìa", &mut cfg.handle_color);
-                color_edit_rgba(ui, "Màu viền nút", &mut cfg.handle_border_color);
-                ui.checkbox(&mut cfg.handle_show_chevron, "Hiện mũi tên nhỏ");
-                ui.checkbox(&mut cfg.handle_always_on_top, "Luôn nổi trên cùng");
-            });
+                    })
+                    .response
+                    .interact(Sense::click());
+                if resp.clicked() {
+                    cfg.apply_style_preset(preset);
+                }
+            }
         });
+
+        ui.add_space(10.0);
+        // Simple 2-control intuitive transparency & contrast row
+        egui::Grid::new("drawer_simple_color_grid")
+            .num_columns(2)
+            .spacing([14.0, 8.0])
+            .show(ui, |ui| {
+                ui.label("Độ đậm nền kính mờ:");
+                let mut opacity = cfg.panel_color[3] as f32 / 255.0;
+                if ui
+                    .add(egui::Slider::new(&mut opacity, 0.05..=0.92).fixed_decimals(2))
+                    .changed()
+                {
+                    cfg.panel_color[3] = (opacity * 255.0).round() as u8;
+                    cfg.handle_color[3] = ((opacity + 0.08).clamp(0.12, 0.95) * 255.0).round() as u8;
+                }
+                ui.end_row();
+
+                ui.label("Màu chữ & đường chia:");
+                ui.horizontal(|ui| {
+                    let is_light_text = (cfg.item_text_color[0] as u32
+                        + cfg.item_text_color[1] as u32
+                        + cfg.item_text_color[2] as u32)
+                        > 420;
+                    if ui.selectable_label(is_light_text, "Chữ sáng").clicked() {
+                        cfg.header_text_color = [255, 255, 255, 245];
+                        cfg.item_text_color = [255, 255, 255, 248];
+                        cfg.divider_color = [255, 255, 255, 92];
+                    }
+                    if ui.selectable_label(!is_light_text, "Chữ tối").clicked() {
+                        cfg.header_text_color = [34, 82, 160, 245];
+                        cfg.item_text_color = [34, 40, 50, 250];
+                        cfg.divider_color = [150, 166, 188, 155];
+                    }
+                });
+                ui.end_row();
+            });
+
+        ui.add_space(6.0);
+        egui::CollapsingHeader::new("Tùy chỉnh màu từng phần (Nâng cao)")
+            .default_open(false)
+            .show(ui, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    color_edit_rgba(ui, "Màu nền vùng", &mut cfg.panel_color);
+                    color_edit_rgba(ui, "Màu viền vùng", &mut cfg.panel_border_color);
+                    color_edit_rgba(ui, "Màu nút rìa", &mut cfg.handle_color);
+                    color_edit_rgba(ui, "Màu viền nút", &mut cfg.handle_border_color);
+                    color_edit_rgba(ui, "Màu đường chia", &mut cfg.divider_color);
+                    color_edit_rgba(ui, "Màu tên vùng", &mut cfg.header_text_color);
+                    color_edit_rgba(ui, "Màu tên app", &mut cfg.item_text_color);
+                });
+            });
     });
 
     ui.add_space(14.0);
 
-    // Card 2: Overlay Panel & Grid Style
+    // Card 2: Edge handle & Grid layout
     card_frame(ui).show(ui, |ui| {
-        ui.label(RichText::new("2. Vùng layout mờ & Lưới Icon").size(15.5).strong());
+        ui.label(RichText::new("2. Nút rìa màn hình & Bố cục lưới Icon").size(15.5).strong());
         ui.add_space(8.0);
 
-        egui::Grid::new("drawer_panel_grid")
+        egui::Grid::new("drawer_geom_grid")
             .num_columns(2)
             .spacing([14.0, 8.0])
             .show(ui, |ui| {
+                ui.label("Vị trí nút ở rìa / góc:");
+                egui::ComboBox::from_id_salt("drawer_edge_pos")
+                    .selected_text(cfg.edge_position.label())
+                    .width(240.0)
+                    .show_ui(ui, |ui| {
+                        for p in DrawerEdgePosition::ALL {
+                            ui.selectable_value(&mut cfg.edge_position, p, p.label());
+                        }
+                    });
+                ui.end_row();
+
+                ui.label("Hình dáng nút:");
+                egui::ComboBox::from_id_salt("drawer_handle_shape")
+                    .selected_text(cfg.handle_shape.label())
+                    .width(240.0)
+                    .show_ui(ui, |ui| {
+                        for s in DrawerHandleShape::ALL {
+                            ui.selectable_value(&mut cfg.handle_shape, s, s.label());
+                        }
+                    });
+                ui.end_row();
+
                 ui.label("Hướng bố cục vùng:");
                 egui::ComboBox::from_id_salt("drawer_orient")
                     .selected_text(cfg.orientation.label())
-                    .width(260.0)
+                    .width(240.0)
                     .show_ui(ui, |ui| {
                         for o in DrawerOrientation::ALL {
                             ui.selectable_value(&mut cfg.orientation, o, o.label());
@@ -492,90 +630,74 @@ pub fn show_drawer_tab(
                     });
                 ui.end_row();
 
-                ui.label("Vị trí vùng mở ra:");
-                egui::ComboBox::from_id_salt("drawer_place")
-                    .selected_text(cfg.placement.label())
-                    .width(260.0)
-                    .show_ui(ui, |ui| {
-                        for pl in DrawerPanelPlacement::ALL {
-                            ui.selectable_value(&mut cfg.placement, pl, pl.label());
-                        }
-                    });
-                ui.end_row();
-
-                ui.label("Chiều rộng vùng (% màn hình):");
-                ui.add(egui::Slider::new(&mut cfg.panel_width_pct, 0.35..=0.96).fixed_decimals(2));
-                ui.end_row();
-
-                ui.label("Chiều cao vùng (% màn hình):");
-                ui.add(egui::Slider::new(&mut cfg.panel_height_pct, 0.35..=0.94).fixed_decimals(2));
-                ui.end_row();
-
-                ui.label("Bo tròn góc vùng:");
-                ui.add(egui::Slider::new(&mut cfg.panel_corner_radius, 8.0..=64.0).suffix(" px"));
-                ui.end_row();
-
-                ui.label("Cỡ icon bên trong:");
-                ui.add(egui::Slider::new(&mut cfg.icon_size_px, 32..=96).suffix(" px"));
-                ui.end_row();
-
-                ui.label("Độ rộng mỗi ô lưới:");
-                ui.add(egui::Slider::new(&mut cfg.cell_width_px, 72..=160).suffix(" px"));
-                ui.end_row();
-
-                ui.label("Độ cao mỗi ô lưới:");
-                ui.add(egui::Slider::new(&mut cfg.cell_height_px, 72..=164).suffix(" px"));
-                ui.end_row();
-
-                ui.label("Độ dày đường phân cách:");
-                ui.add(egui::Slider::new(&mut cfg.divider_thickness, 1.0..=5.0).suffix(" px"));
+                ui.label("Kích thước icon:");
+                let mut sz = cfg.icon_size_px;
+                if ui.add(egui::Slider::new(&mut sz, 32..=96).suffix(" px")).changed() {
+                    cfg.set_icon_size_proportional(sz);
+                }
                 ui.end_row();
             });
 
         ui.add_space(6.0);
-        ui.horizontal_wrapped(|ui| {
-            color_edit_rgba(ui, "Màu nền mờ", &mut cfg.panel_color);
-            color_edit_rgba(ui, "Màu viền vùng", &mut cfg.panel_border_color);
-            color_edit_rgba(ui, "Màu đường chia", &mut cfg.divider_color);
-            color_edit_rgba(ui, "Màu tên vùng", &mut cfg.header_text_color);
-            color_edit_rgba(ui, "Màu tên app", &mut cfg.item_text_color);
-        });
-
-        ui.add_space(8.0);
-        egui::CollapsingHeader::new("Tùy chọn tương tác nâng cao")
+        egui::CollapsingHeader::new("Thông số kích thước & tương tác chi tiết (Nâng cao)")
             .default_open(false)
             .show(ui, |ui| {
+                egui::Grid::new("drawer_adv_grid")
+                    .num_columns(2)
+                    .spacing([14.0, 8.0])
+                    .show(ui, |ui| {
+                        ui.label("Vị trí vùng mở ra:");
+                        egui::ComboBox::from_id_salt("drawer_place")
+                            .selected_text(cfg.placement.label())
+                            .width(230.0)
+                            .show_ui(ui, |ui| {
+                                for pl in DrawerPanelPlacement::ALL {
+                                    ui.selectable_value(&mut cfg.placement, pl, pl.label());
+                                }
+                            });
+                        ui.end_row();
+                        ui.label("Độ dài nút rìa:");
+                        ui.add(egui::Slider::new(&mut cfg.handle_width, 56..=320).suffix(" px"));
+                        ui.end_row();
+                        ui.label("Độ dày nút rìa:");
+                        ui.add(egui::Slider::new(&mut cfg.handle_thickness, 12..=52).suffix(" px"));
+                        ui.end_row();
+                        ui.label("Dịch vị trí dọc rìa:");
+                        ui.add(egui::Slider::new(&mut cfg.handle_edge_offset, -400..=400).suffix(" px"));
+                        ui.end_row();
+                        ui.label("Rộng vùng (% màn hình):");
+                        ui.add(egui::Slider::new(&mut cfg.panel_width_pct, 0.35..=0.96).fixed_decimals(2));
+                        ui.end_row();
+                        ui.label("Cao vùng (% màn hình):");
+                        ui.add(egui::Slider::new(&mut cfg.panel_height_pct, 0.35..=0.94).fixed_decimals(2));
+                        ui.end_row();
+                        ui.label("Bo tròn góc vùng:");
+                        ui.add(egui::Slider::new(&mut cfg.panel_corner_radius, 8.0..=64.0).suffix(" px"));
+                        ui.end_row();
+                        ui.label("Độ rộng mỗi ô lưới:");
+                        ui.add(egui::Slider::new(&mut cfg.cell_width_px, 72..=172).suffix(" px"));
+                        ui.end_row();
+                        ui.label("Độ cao mỗi ô lưới:");
+                        ui.add(egui::Slider::new(&mut cfg.cell_height_px, 70..=176).suffix(" px"));
+                        ui.end_row();
+                    });
+                ui.add_space(6.0);
+                ui.checkbox(&mut cfg.handle_show_chevron, "Hiện mũi tên nhỏ trên nút rìa");
                 ui.checkbox(&mut cfg.show_labels, "Hiện tên ứng dụng dưới icon");
-                ui.checkbox(
-                    &mut cfg.use_theme_icon_frame,
-                    "Dùng khung Icon của Theme hiện tại cho icon trong Ngăn kéo",
-                );
-                ui.checkbox(
-                    &mut cfg.single_click_launch,
-                    "Mở app bằng 1 lần click (như điện thoại; bỏ chọn = nháy đúp)",
-                );
-                ui.checkbox(
-                    &mut cfg.hide_on_launch,
-                    "Tự động ẩn Ngăn kéo sau khi bấm mở app",
-                );
-                ui.checkbox(
-                    &mut cfg.show_zone_toolbar,
-                    "Hiện thanh nút nhỏ gọn (Ngang/Dọc, + Vùng, Cài đặt) trong Ngăn kéo",
-                );
-                ui.checkbox(
-                    &mut cfg.sync_real_desktop_positions,
-                    "Tự đồng bộ thứ tự icon lên Desktop thật sau khi kéo thả",
-                );
+                ui.checkbox(&mut cfg.single_click_launch, "Mở app bằng 1 lần click (bỏ chọn = nháy đúp)");
+                ui.checkbox(&mut cfg.hide_on_launch, "Tự ẩn Ngăn kéo sau khi bấm mở app");
+                ui.checkbox(&mut cfg.show_zone_toolbar, "Hiện thanh nút nhanh (−/+, Ngang↔Dọc, +Vùng, ⚙)");
+                ui.checkbox(&mut cfg.sync_real_desktop_positions, "Tự đồng bộ thứ tự icon lên Desktop thật");
             });
     });
 
     ui.add_space(14.0);
 
-    // Card 3: Zone Management (never deletes any icon!)
+    // Card 3: Zone management
     card_frame(ui).show(ui, |ui| {
         ui.horizontal(|ui| {
             ui.label(
-                RichText::new(format!("3. Quản lý các vùng phân loại ({})", cfg.zones.len()))
+                RichText::new(format!("3. Vùng phân loại ({})", cfg.zones.len()))
                     .size(15.5)
                     .strong(),
             );
@@ -586,7 +708,7 @@ pub fn show_drawer_tab(
             });
         });
         ui.label(
-            RichText::new("Mẹo: Khi mở Ngăn kéo ngoài màn hình, bạn có thể kéo thả icon trực tiếp giữa các vùng, nháy đúp tên vùng để sửa tên tiếng Việt, hoặc bấm chuột phải để gộp vùng (không bao giờ tự xóa icon).")
+            RichText::new("Mẹo: Ngoài màn hình, giữ Ctrl + cuộn chuột để đổi cỡ icon, kéo góc dưới phải để co giãn vùng, nháy đúp tên vùng để sửa, và chuột phải app để mở menu Windows 11 gốc.")
                 .size(12.0)
                 .color(subtle_text(dark)),
         );
@@ -603,7 +725,6 @@ pub fn show_drawer_tab(
                 ui_state.new_zone_name.clear();
             }
         });
-
         ui.add_space(8.0);
 
         let zone_snapshot: Vec<(String, String, usize)> = cfg
@@ -636,24 +757,17 @@ pub fn show_drawer_tab(
                     .show(ui, |ui| {
                         ui.horizontal_wrapped(|ui| {
                             if let Some(z_mut) = cfg.zones.iter_mut().find(|z| z.id == *zid) {
-                                ui.add(
-                                    egui::TextEdit::singleline(&mut z_mut.name)
-                                        .desired_width(180.0),
-                                );
+                                ui.add(egui::TextEdit::singleline(&mut z_mut.name).desired_width(180.0));
                             }
                             ui.label(
                                 RichText::new(format!("{} icon", count))
                                     .size(12.0)
                                     .color(subtle_text(dark)),
                             );
-
                             if ui.add_enabled(zi > 0, egui::Button::new("↑")).clicked() {
                                 pending_move = Some((zid.clone(), -1));
                             }
-                            if ui
-                                .add_enabled(zi + 1 < zone_snapshot.len(), egui::Button::new("↓"))
-                                .clicked()
-                            {
+                            if ui.add_enabled(zi + 1 < zone_snapshot.len(), egui::Button::new("↓")).clicked() {
                                 pending_move = Some((zid.clone(), 1));
                             }
 
@@ -696,11 +810,7 @@ pub fn show_drawer_tab(
                                     pending_merge = Some((zid.clone(), selected_dst.clone()));
                                 }
                             } else {
-                                ui.label(
-                                    RichText::new(format!("({})", zname))
-                                        .size(11.0)
-                                        .color(subtle_text(dark)),
-                                );
+                                ui.label(RichText::new(format!("({})", zname)).size(11.0).color(subtle_text(dark)));
                             }
                         });
                     });

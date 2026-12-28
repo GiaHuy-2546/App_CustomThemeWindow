@@ -3,6 +3,7 @@ pub mod desktop_engine;
 pub mod desktop_snapshot;
 pub mod icon_drawer;
 pub mod installer;
+pub mod shell_menu;
 pub mod shortcut_arrow;
 pub mod tray;
 

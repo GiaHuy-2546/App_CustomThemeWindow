@@ -707,12 +707,39 @@ impl Default for IconDrawerZone {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum DrawerStylePreset {
+    /// Pure colorless frosted translucent glass (default)
+    GlassClear,
+    /// Soft milky light frost
+    SoftLight,
+    /// Soft calm dark slate frost
+    SoftDark,
+    /// Warm cream frost (like VíDụ.png)
+    WarmCream,
+}
+
+impl DrawerStylePreset {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::GlassClear => "Kính mờ không màu",
+            Self::SoftLight => "Sáng mờ dịu",
+            Self::SoftDark => "Tối mờ dịu",
+            Self::WarmCream => "Kem ấm nhẹ",
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct IconDrawerConfig {
     pub enabled: bool,
     pub hide_real_desktop_icons: bool,
     pub sync_real_desktop_positions: bool,
+    /// Enable true Windows 11 hardware frosted Gaussian blur behind panel & handle
+    pub glass_blur_enabled: bool,
+    /// Quick visual style preset for one-click intuitive color setup
+    pub style_preset: DrawerStylePreset,
     // Handle button at screen edge
     pub edge_position: DrawerEdgePosition,
     pub handle_shape: DrawerHandleShape,
@@ -723,6 +750,7 @@ pub struct IconDrawerConfig {
     pub handle_color: [u8; 4],
     pub handle_border_color: [u8; 4],
     pub handle_show_chevron: bool,
+    /// False (default) = show only on Desktop layer; True = float above all apps
     pub handle_always_on_top: bool,
     // Frosted overlay layout panel
     pub orientation: DrawerOrientation,
@@ -755,32 +783,34 @@ impl Default for IconDrawerConfig {
             enabled: false,
             hide_real_desktop_icons: true,
             sync_real_desktop_positions: false,
+            glass_blur_enabled: true,
+            style_preset: DrawerStylePreset::GlassClear,
             edge_position: DrawerEdgePosition::TopCenter,
             handle_shape: DrawerHandleShape::Trapezoid,
-            handle_width: 170,
-            handle_thickness: 26,
+            handle_width: 168,
+            handle_thickness: 24,
             handle_edge_offset: 0,
             handle_corner_radius: 10.0,
-            handle_color: [255, 241, 186, 218],
-            handle_border_color: [228, 206, 138, 210],
+            handle_color: [255, 255, 255, 58],
+            handle_border_color: [255, 255, 255, 130],
             handle_show_chevron: true,
-            handle_always_on_top: true,
+            handle_always_on_top: false,
             orientation: DrawerOrientation::Horizontal,
             placement: DrawerPanelPlacement::Center,
-            panel_width_pct: 0.86,
-            panel_height_pct: 0.80,
-            panel_corner_radius: 40.0,
-            panel_color: [255, 253, 247, 224],
-            panel_border_color: [224, 216, 202, 215],
-            divider_color: [228, 144, 80, 185],
-            divider_thickness: 2.0,
-            header_text_color: [198, 106, 40, 248],
-            item_text_color: [38, 44, 54, 250],
+            panel_width_pct: 0.84,
+            panel_height_pct: 0.78,
+            panel_corner_radius: 28.0,
+            panel_color: [255, 255, 255, 36],
+            panel_border_color: [255, 255, 255, 120],
+            divider_color: [255, 255, 255, 92],
+            divider_thickness: 1.5,
+            header_text_color: [255, 255, 255, 245],
+            item_text_color: [255, 255, 255, 248],
             icon_size_px: 52,
             cell_width_px: 108,
             cell_height_px: 102,
             show_labels: true,
-            use_theme_icon_frame: false,
+            use_theme_icon_frame: true,
             single_click_launch: true,
             hide_on_launch: true,
             show_zone_toolbar: true,
@@ -790,6 +820,61 @@ impl Default for IconDrawerConfig {
 }
 
 impl IconDrawerConfig {
+    /// Apply one clean visual preset so users don't have to tweak 5 separate RGBA pickers.
+    pub fn apply_style_preset(&mut self, preset: DrawerStylePreset) {
+        self.style_preset = preset;
+        match preset {
+            DrawerStylePreset::GlassClear => {
+                self.glass_blur_enabled = true;
+                self.handle_color = [255, 255, 255, 58];
+                self.handle_border_color = [255, 255, 255, 130];
+                self.panel_color = [255, 255, 255, 36];
+                self.panel_border_color = [255, 255, 255, 120];
+                self.divider_color = [255, 255, 255, 92];
+                self.header_text_color = [255, 255, 255, 245];
+                self.item_text_color = [255, 255, 255, 248];
+            }
+            DrawerStylePreset::SoftLight => {
+                self.glass_blur_enabled = true;
+                self.handle_color = [248, 250, 254, 155];
+                self.handle_border_color = [212, 220, 232, 200];
+                self.panel_color = [248, 250, 254, 165];
+                self.panel_border_color = [212, 220, 232, 205];
+                self.divider_color = [180, 194, 214, 175];
+                self.header_text_color = [34, 88, 168, 245];
+                self.item_text_color = [34, 42, 54, 250];
+            }
+            DrawerStylePreset::SoftDark => {
+                self.glass_blur_enabled = true;
+                self.handle_color = [28, 34, 44, 148];
+                self.handle_border_color = [120, 138, 164, 135];
+                self.panel_color = [24, 30, 40, 145];
+                self.panel_border_color = [130, 146, 170, 118];
+                self.divider_color = [160, 178, 204, 86];
+                self.header_text_color = [218, 230, 248, 248];
+                self.item_text_color = [238, 242, 248, 248];
+            }
+            DrawerStylePreset::WarmCream => {
+                self.glass_blur_enabled = true;
+                self.handle_color = [255, 241, 186, 195];
+                self.handle_border_color = [228, 206, 138, 205];
+                self.panel_color = [255, 252, 245, 175];
+                self.panel_border_color = [224, 214, 198, 205];
+                self.divider_color = [224, 144, 84, 180];
+                self.header_text_color = [194, 102, 38, 248];
+                self.item_text_color = [38, 44, 54, 250];
+            }
+        }
+    }
+
+    /// Adjust `icon_size_px` and scale grid cell dimensions cleanly together so spacing always stays even.
+    pub fn set_icon_size_proportional(&mut self, new_px: u32) {
+        let clamped = new_px.clamp(32, 96);
+        self.icon_size_px = clamped;
+        let frame_extra = if self.use_theme_icon_frame { 18 } else { 0 };
+        self.cell_width_px = (clamped + frame_extra + 42).clamp(76, 178);
+        self.cell_height_px = (clamped + frame_extra + if self.show_labels { 42 } else { 20 }).clamp(72, 184);
+    }
     /// Ensure zones stay consistent with real desktop items without ever deleting items from the desktop.
     /// Returns `true` if `self.zones` changed and should be saved.
     pub fn reconcile_with_items(&mut self, real_keys: &[String]) -> bool {

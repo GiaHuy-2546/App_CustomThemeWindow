@@ -47,7 +47,7 @@ pub struct MediaPreviewCache {
 
     // Real Windows 11 Desktop Snapshot (positions, sizes, real icons, real wallpaper!)
     pub desktop_snap: DesktopSnapshot,
-    desktop_icon_textures: Vec<Option<TextureHandle>>,
+    pub desktop_icon_textures: Vec<Option<TextureHandle>>,
     desktop_icons_uploaded: bool,
     sys_wp_tex: Option<TextureHandle>,
     pub preview_size_override: Option<DesktopIconSize>,
@@ -913,44 +913,53 @@ pub fn ui_color_adjust(ui: &mut Ui, id_salt: &str, adj: &mut ColorAdjust) {
             .num_columns(2)
             .spacing([14.0, 8.0])
             .show(ui, |ui| {
-                ui.label("Độ sáng (Brightness):");
+                ui.label("Độ sáng:");
                 ui.add(egui::Slider::new(&mut adj.brightness, -0.6..=0.6).fixed_decimals(2));
                 ui.end_row();
 
-                ui.label("Độ tương phản (Contrast):");
+                ui.label("Độ tương phản:");
                 ui.add(egui::Slider::new(&mut adj.contrast, -0.6..=0.8).fixed_decimals(2));
                 ui.end_row();
 
-                ui.label("Độ bão hòa (Saturation):");
+                ui.label("Độ rực màu:");
                 ui.add(egui::Slider::new(&mut adj.saturation, -1.0..=1.0).fixed_decimals(2));
                 ui.end_row();
 
-                ui.label("Tông màu (Hue):");
-                ui.add(egui::Slider::new(&mut adj.hue_shift, -180.0..=180.0).suffix("°"));
-                ui.end_row();
-
-                ui.label("Phủ màu (Tint):");
-                ui.horizontal(|ui| {
-                    let mut c = Color32::from_rgba_unmultiplied(
-                        adj.tint_color[0],
-                        adj.tint_color[1],
-                        adj.tint_color[2],
-                        255,
-                    );
-                    if ui.color_edit_button_srgba(&mut c).changed() {
-                        adj.tint_color = [c.r(), c.g(), c.b(), 255];
-                    }
-                    ui.add(
-                        egui::Slider::new(&mut adj.tint_strength, 0.0..=1.0)
-                            .text("Mức độ")
-                            .fixed_decimals(2),
-                    );
-                });
-                ui.end_row();
-
-                ui.label("Độ mờ đục (Opacity):");
+                ui.label("Độ rõ / mờ đục:");
                 ui.add(egui::Slider::new(&mut adj.opacity, 0.05..=1.0).fixed_decimals(2));
                 ui.end_row();
+            });
+
+        egui::CollapsingHeader::new("Phủ màu (Tint) & Xoay tông màu (Hue) nâng cao")
+            .default_open(adj.tint_strength > 0.01 || adj.hue_shift.abs() > 0.5)
+            .show(ui, |ui| {
+                egui::Grid::new(format!("grid_adj_adv_{}", id_salt))
+                    .num_columns(2)
+                    .spacing([14.0, 8.0])
+                    .show(ui, |ui| {
+                        ui.label("Tông màu (Hue):");
+                        ui.add(egui::Slider::new(&mut adj.hue_shift, -180.0..=180.0).suffix("°"));
+                        ui.end_row();
+
+                        ui.label("Phủ màu (Tint):");
+                        ui.horizontal(|ui| {
+                            let mut c = Color32::from_rgba_unmultiplied(
+                                adj.tint_color[0],
+                                adj.tint_color[1],
+                                adj.tint_color[2],
+                                255,
+                            );
+                            if ui.color_edit_button_srgba(&mut c).changed() {
+                                adj.tint_color = [c.r(), c.g(), c.b(), 255];
+                            }
+                            ui.add(
+                                egui::Slider::new(&mut adj.tint_strength, 0.0..=1.0)
+                                    .text("Mức độ")
+                                    .fixed_decimals(2),
+                            );
+                        });
+                        ui.end_row();
+                    });
             });
     });
 }

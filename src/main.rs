@@ -209,10 +209,11 @@ fn main() {
             }
         }
 
+        let sample_theme = crate::theme::ThemeProfile::preset_morning_mist();
         let mut engine = crate::win32::icon_drawer::IconDrawerEngine::spawn(
             tmp_settings,
             cfg,
-            None,
+            Some(sample_theme.icon_frame),
         );
         std::thread::sleep(std::time::Duration::from_millis(450));
         let vis_while_hidden = crate::win32::desktop_snapshot::are_real_desktop_icons_visible();

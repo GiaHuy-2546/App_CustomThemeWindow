@@ -5,7 +5,7 @@ use crate::ui::preview::{
     color_edit_rgba, draw_desktop_preview, draw_preview_toolbar, ui_color_adjust,
     MediaPreviewCache,
 };
-use crate::ui::{card_frame, subtle_text};
+use crate::ui::{card_frame, subtle_text, toggle_switch};
 
 pub fn show_wallpaper_tab(
     ui: &mut Ui,
@@ -15,11 +15,28 @@ pub fn show_wallpaper_tab(
 ) {
     let dark = ui.visuals().dark_mode;
 
-    ui.label(RichText::new("Nền Desktop").size(22.0).strong());
-    ui.label(
-        RichText::new("Chọn ảnh tĩnh, ảnh động GIF, video (GPU Direct3D 11) hoặc màu dịu nhẹ cho màn hình nền Windows 11.")
-            .color(subtle_text(dark)),
-    );
+    ui.horizontal(|ui| {
+        ui.vertical(|ui| {
+            ui.label(RichText::new("Nền Desktop").size(22.0).strong());
+            ui.label(
+                RichText::new("Chọn ảnh tĩnh, ảnh động GIF, video (GPU Direct3D 11) hoặc màu dịu nhẹ cho màn hình nền.")
+                    .color(subtle_text(dark)),
+            );
+        });
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            toggle_switch(ui, &mut theme.wallpaper.enabled);
+            ui.label(
+                RichText::new(if theme.wallpaper.enabled { "Đang BẬT" } else { "Đang TẮT" })
+                    .size(12.5)
+                    .strong()
+                    .color(if theme.wallpaper.enabled {
+                        crate::ui::accent_blue(dark)
+                    } else {
+                        subtle_text(dark)
+                    }),
+            );
+        });
+    });
     ui.add_space(14.0);
 
     // Live Preview Card (with live video playback + real desktop icon layout!)
@@ -35,9 +52,6 @@ pub fn show_wallpaper_tab(
 
     let wp = &mut theme.wallpaper;
     card_frame(ui).show(ui, |ui| {
-        ui.checkbox(&mut wp.enabled, "Bật tùy chỉnh nền Desktop");
-        ui.add_space(8.0);
-
         ui.add_enabled_ui(wp.enabled, |ui| {
             egui::ComboBox::from_label("Loại nền")
                 .selected_text(wp.source.label())
