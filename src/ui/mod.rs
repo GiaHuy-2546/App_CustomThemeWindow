@@ -102,9 +102,7 @@ impl StudioApp {
                 .to_string(),
         };
 
-        let show_first_run_setup = !installer::is_installed()
-            && !installer::is_running_from_install_dir()
-            && !manager.settings.dismissed_install_prompt;
+        let show_first_run_setup = false;
 
         Self {
             tab: NavTab::Themes,

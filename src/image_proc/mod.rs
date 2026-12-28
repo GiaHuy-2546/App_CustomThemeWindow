@@ -826,7 +826,7 @@ fn encode_ico_dib_32bpp(img: &RgbaImage) -> Vec<u8> {
         let row_off = (y as usize) * and_row_bytes;
         for x in 0..w {
             let p = *img.get_pixel(x, src_y);
-            if p[3] < 16 {
+            if p[3] == 0 {
                 and_buf[row_off + (x as usize) / 8] |= 0x80 >> (x % 8);
             }
         }
@@ -835,28 +835,39 @@ fn encode_ico_dib_32bpp(img: &RgbaImage) -> Vec<u8> {
     out
 }
 
+/// Prevent Windows 11 Explorer from downgrading an all-zero-alpha 32-bit ICO to opaque 24-bit RGB
+/// (which causes black squares on desktop shortcuts). Placing a single invisible 1/255 alpha pixel
+/// at (0, 0) keeps Windows 11 in true 32-bit ARGB alpha-blending mode with zero visible artifact.
+fn ensure_win11_alpha_not_black(img: &mut RgbaImage) {
+    if img.width() > 0 && img.height() > 0 && img.pixels().all(|p| p[3] == 0) {
+        img.put_pixel(0, 0, Rgba([0, 0, 0, 1]));
+    }
+}
+
 /// Write a Windows 11-safe multi-resolution `.ico` file:
-/// - Uncompressed 32-bit DIB + AND mask for 16, 32, 48, 64 px (required by Explorer Shell Icons\29!)
+/// - Uncompressed 32-bit DIB + AND mask for 16, 20, 24, 32, 40, 48, 64 px (all Win11 DPI scales!)
 /// - PNG-encoded 256x256 for high-DPI Jumbo icons
 pub fn save_rgba_as_ico(master: &RgbaImage, out_path: &Path) -> Result<(), String> {
-    let dib_sizes: [u32; 4] = [16, 32, 48, 64];
-    let mut entries: Vec<(u32, Vec<u8>)> = Vec::with_capacity(5);
+    let dib_sizes: [u32; 7] = [16, 20, 24, 32, 40, 48, 64];
+    let mut entries: Vec<(u32, Vec<u8>)> = Vec::with_capacity(8);
 
     for &sz in &dib_sizes {
-        let resized = if master.width() == sz && master.height() == sz {
+        let mut resized = if master.width() == sz && master.height() == sz {
             master.clone()
         } else {
             image::imageops::resize(master, sz, sz, FilterType::Lanczos3)
         };
+        ensure_win11_alpha_not_black(&mut resized);
         entries.push((sz, encode_ico_dib_32bpp(&resized)));
     }
 
     // 256x256 PNG entry
-    let big = if master.width() == 256 && master.height() == 256 {
+    let mut big = if master.width() == 256 && master.height() == 256 {
         master.clone()
     } else {
         image::imageops::resize(master, 256, 256, FilterType::Lanczos3)
     };
+    ensure_win11_alpha_not_black(&mut big);
     let mut png_buf = Vec::new();
     DynamicImage::ImageRgba8(big)
         .write_to(&mut std::io::Cursor::new(&mut png_buf), image::ImageFormat::Png)

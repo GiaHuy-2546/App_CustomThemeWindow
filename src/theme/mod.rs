@@ -203,11 +203,64 @@ impl IconFrameSource {
     ];
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum DesktopIconSize {
+    /// Windows 11 Small icons (32 px logical)
+    Small,
+    /// Windows 11 Medium icons (48 px logical — default)
+    Medium,
+    /// Windows 11 Large icons (96 px logical)
+    Large,
+}
+
+impl DesktopIconSize {
+    pub fn from_registry_px(px: u32) -> Self {
+        if px <= 36 {
+            Self::Small
+        } else if px <= 72 {
+            Self::Medium
+        } else {
+            Self::Large
+        }
+    }
+
+    pub fn logical_icon_px(self) -> u32 {
+        match self {
+            Self::Small => 32,
+            Self::Medium => 48,
+            Self::Large => 96,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Small => "Nhỏ (Small • 32px)",
+            Self::Medium => "Vừa (Medium • 48px)",
+            Self::Large => "Lớn (Large • 96px)",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum IconFrameSizePreset {
+    /// Automatically matches Windows 11's current Desktop icon size (Small / Medium / Large)
+    Auto,
+    /// Tuned for Windows 11 Small desktop icons (32 px)
+    Small,
+    /// Tuned for Windows 11 Medium desktop icons (48 px — default)
+    Medium,
+    /// Tuned for Windows 11 Large desktop icons (96 px)
+    Large,
+    /// Manual custom dimensions (Advanced)
+    Custom,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct IconFrameConfig {
     pub enabled: bool,
     pub source: IconFrameSource,
+    pub size_preset: IconFrameSizePreset,
     pub media_path: Option<String>,
     pub fill_color: [u8; 4],
     pub gradient_enabled: bool,
@@ -233,6 +286,7 @@ impl Default for IconFrameConfig {
         Self {
             enabled: true,
             source: IconFrameSource::Color,
+            size_preset: IconFrameSizePreset::Auto,
             media_path: None,
             fill_color: [255, 255, 255, 175],
             gradient_enabled: true,
@@ -242,8 +296,8 @@ impl Default for IconFrameConfig {
             border_color: [188, 202, 220, 195],
             border_thickness: 1.5,
             corner_radius: 14.0,
-            frame_width: 74,
-            frame_height: 74,
+            frame_width: 66,
+            frame_height: 66,
             include_label_area: false,
             offset_x: 0,
             offset_y: 0,
@@ -255,6 +309,66 @@ impl Default for IconFrameConfig {
             },
             gif_speed: 1.0,
         }
+    }
+}
+
+impl IconFrameConfig {
+    /// Resolve final logical (width, height, corner_radius) at 100% DPI for the given Desktop icon size.
+    /// Multiply by `dpi_scale` (e.g. 1.25 at 125% Windows scaling) for physical desktop pixels.
+    pub fn resolved_logical_dimensions(&self, detected_icon_size: DesktopIconSize) -> (u32, u32, f32) {
+        let effective_tier = match self.size_preset {
+            IconFrameSizePreset::Auto => Some(detected_icon_size),
+            IconFrameSizePreset::Small => Some(DesktopIconSize::Small),
+            IconFrameSizePreset::Medium => Some(DesktopIconSize::Medium),
+            IconFrameSizePreset::Large => Some(DesktopIconSize::Large),
+            IconFrameSizePreset::Custom => None,
+        };
+
+        match effective_tier {
+            Some(DesktopIconSize::Small) => {
+                if self.include_label_area {
+                    (66, 68, 10.0)
+                } else {
+                    (46, 46, 10.0)
+                }
+            }
+            Some(DesktopIconSize::Medium) => {
+                if self.include_label_area {
+                    (72, 76, 13.0)
+                } else {
+                    (64, 64, 13.0)
+                }
+            }
+            Some(DesktopIconSize::Large) => {
+                if self.include_label_area {
+                    (118, 134, 20.0)
+                } else {
+                    (112, 112, 20.0)
+                }
+            }
+            None => (
+                self.frame_width.clamp(24, 240),
+                self.frame_height.clamp(24, 240),
+                self.corner_radius.clamp(0.0, 64.0),
+            ),
+        }
+    }
+
+    /// Resolve physical pixel dimensions on a monitor with `dpi_scale` (1.0 = 96 DPI, 1.25 = 120 DPI).
+    pub fn resolved_physical_config(
+        &self,
+        detected_icon_size: DesktopIconSize,
+        dpi_scale: f32,
+    ) -> Self {
+        let scale = dpi_scale.clamp(0.75, 3.0);
+        let (lw, lh, lr) = self.resolved_logical_dimensions(detected_icon_size);
+        let mut out = self.clone();
+        out.frame_width = ((lw as f32 * scale).round() as u32).clamp(24, 260);
+        out.frame_height = ((lh as f32 * scale).round() as u32).clamp(24, 260);
+        out.corner_radius = (lr * scale).clamp(0.0, 72.0);
+        out.offset_x = (self.offset_x as f32 * scale).round() as i32;
+        out.offset_y = (self.offset_y as f32 * scale).round() as i32;
+        out
     }
 }
 

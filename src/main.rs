@@ -122,6 +122,17 @@ fn main() {
         return;
     }
 
+    // 4a. Export app_icon.ico helper (for installer / packaging)
+    if let Some(pos) = args.iter().position(|a| a == "--export-icon") {
+        let dest = args
+            .get(pos + 1)
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| std::path::PathBuf::from("assets/app_icon.ico"));
+        let _ = std::fs::remove_file(&dest);
+        let _ = ensure_app_icon_ico(&dest);
+        return;
+    }
+
     // 4b. Generate Showcase Screenshots for README
     if let Some(pos) = args.iter().position(|a| a == "--render-screenshots") {
         let dir = args
@@ -314,13 +325,32 @@ mod tests {
         apply_color_adjust_bgra_fast(&mut sample_bgra, &lut, None);
         assert_ne!(sample_bgra[0], 100);
 
-        // Icon frame rendering
-        let if_cfg = IconFrameConfig::default();
-        let frame_img = render_icon_frame(&if_cfg, None);
-        assert_eq!(frame_img.width(), if_cfg.frame_width + 16);
-        assert_eq!(frame_img.height(), if_cfg.frame_height + 16);
+        // Icon frame rendering + 3 Windows 11 default size presets (Small/Medium/Large)
+        let mut if_cfg = IconFrameConfig::default();
+        if_cfg.size_preset = crate::theme::IconFrameSizePreset::Small;
+        assert_eq!(
+            if_cfg.resolved_logical_dimensions(crate::theme::DesktopIconSize::Medium),
+            (46, 46, 10.0)
+        );
+        if_cfg.size_preset = crate::theme::IconFrameSizePreset::Medium;
+        assert_eq!(
+            if_cfg.resolved_logical_dimensions(crate::theme::DesktopIconSize::Small),
+            (64, 64, 13.0)
+        );
+        if_cfg.size_preset = crate::theme::IconFrameSizePreset::Large;
+        assert_eq!(
+            if_cfg.resolved_logical_dimensions(crate::theme::DesktopIconSize::Small),
+            (112, 112, 20.0)
+        );
+        if_cfg.size_preset = crate::theme::IconFrameSizePreset::Auto;
+        let phys = if_cfg.resolved_physical_config(crate::theme::DesktopIconSize::Medium, 1.25);
+        assert_eq!((phys.frame_width, phys.frame_height), (80, 80));
 
-        // Blank shortcut arrow multi-size 32bpp DIB+AND ICO
+        let frame_img = render_icon_frame(&phys, None);
+        assert_eq!(frame_img.width(), phys.frame_width + 16);
+        assert_eq!(frame_img.height(), phys.frame_height + 16);
+
+        // Blank shortcut arrow multi-size 32bpp DIB+AND ICO (must have anti-black-box pixel alpha=1!)
         let hidden_cfg = ShortcutArrowConfig {
             mode: ShortcutArrowMode::Hidden,
             ..Default::default()
@@ -329,7 +359,8 @@ mod tests {
         assert!(hidden_img.pixels().all(|p| p[3] == 0));
         let blank_ico = tmp.join("blank_arrow.ico");
         save_rgba_as_ico(&hidden_img, &blank_ico).expect("save blank DIB ico");
-        assert!(image::open(&blank_ico).is_ok());
+        let decoded_blank = image::open(&blank_ico).expect("decode blank ico").to_rgba8();
+        assert_eq!(decoded_blank.get_pixel(0, 0)[3], 1, "Win11 anti-black-box alpha=1 pixel");
 
         // Modern arrow multi-size DIB+AND ICO
         let arrow_cfg = ShortcutArrowConfig {

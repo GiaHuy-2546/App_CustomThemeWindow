@@ -2,7 +2,8 @@ use egui::{RichText, Ui};
 
 use crate::theme::{FitMode, ThemeProfile, VideoQualityPreset, WallpaperSource};
 use crate::ui::preview::{
-    color_edit_rgba, draw_desktop_preview, ui_color_adjust, MediaPreviewCache,
+    color_edit_rgba, draw_desktop_preview, draw_preview_toolbar, ui_color_adjust,
+    MediaPreviewCache,
 };
 use crate::ui::{card_frame, subtle_text};
 
@@ -16,16 +17,18 @@ pub fn show_wallpaper_tab(
 
     ui.label(RichText::new("Nền Desktop").size(22.0).strong());
     ui.label(
-        RichText::new("Chọn ảnh tĩnh, ảnh động GIF, video hoặc màu dịu nhẹ cho màn hình nền Windows 11.")
+        RichText::new("Chọn ảnh tĩnh, ảnh động GIF, video (GPU Direct3D 11) hoặc màu dịu nhẹ cho màn hình nền Windows 11.")
             .color(subtle_text(dark)),
     );
     ui.add_space(14.0);
 
-    // Live Preview Card
+    // Live Preview Card (with live video playback + real desktop icon layout!)
     card_frame(ui).show(ui, |ui| {
-        ui.label(RichText::new("Xem trước màn hình").size(14.0).strong());
-        ui.add_space(8.0);
-        draw_desktop_preview(ui, cache, theme, ffmpeg_custom, 620.0);
+        ui.label(RichText::new("Xem trước màn hình thật (Phát động trực tiếp)").size(14.0).strong());
+        ui.add_space(4.0);
+        draw_preview_toolbar(ui, cache);
+        ui.add_space(6.0);
+        draw_desktop_preview(ui, cache, theme, ffmpeg_custom, 640.0);
     });
 
     ui.add_space(14.0);

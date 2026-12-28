@@ -1,8 +1,9 @@
 use egui::{RichText, Ui};
 
-use crate::theme::{IconFrameSource, ShortcutArrowMode, ThemeProfile};
+use crate::theme::{IconFrameSizePreset, IconFrameSource, ShortcutArrowMode, ThemeProfile};
 use crate::ui::preview::{
-    color_edit_rgba, draw_icon_frame_live_preview, ui_color_adjust, MediaPreviewCache,
+    color_edit_rgba, draw_icon_frame_live_preview, draw_preview_toolbar, ui_color_adjust,
+    MediaPreviewCache,
 };
 use crate::ui::{card_frame, subtle_text};
 
@@ -25,33 +26,34 @@ pub fn show_icon_tab(
 
     ui.label(RichText::new("Khung Icon & Mũi tên Shortcut").size(22.0).strong());
     ui.label(
-        RichText::new("Thêm khung nền cho icon ngoài Desktop (màu, ảnh hoặc GIF) và ẩn/chỉnh sửa mũi tên shortcut ở góc trái dưới.")
+        RichText::new("Thêm khung nền khớp với 3 kích thước icon của Windows 11 (Nhỏ / Vừa / Lớn) và ẩn/chỉnh sửa mũi tên shortcut.")
             .color(subtle_text(dark)),
     );
     ui.add_space(14.0);
 
-    // Live 1:1 Interactive Preview Card
+    // Live 1:1 Interactive Preview Card using real desktop icons & exact size presets!
     card_frame(ui).show(ui, |ui| {
+        let active_sz = cache.active_preview_icon_size();
+        let (rw, rh, _rr) = theme.icon_frame.resolved_logical_dimensions(active_sz);
         ui.horizontal(|ui| {
-            ui.label(RichText::new("Xem trước trực tiếp (Tỷ lệ 1:1)").size(14.0).strong());
+            ui.label(RichText::new("Xem trước trực tiếp (Tỷ lệ 1:1 theo Desktop thật)").size(14.0).strong());
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.label(
-                    RichText::new(format!(
-                        "Kích thước khung: {} × {} px",
-                        theme.icon_frame.frame_width, theme.icon_frame.frame_height
-                    ))
-                    .size(12.0)
-                    .color(subtle_text(dark)),
+                    RichText::new(format!("Khung đang áp dụng: {} × {} px", rw, rh))
+                        .size(12.0)
+                        .color(subtle_text(dark)),
                 );
             });
         });
-        ui.add_space(8.0);
+        ui.add_space(4.0);
+        draw_preview_toolbar(ui, cache);
+        ui.add_space(6.0);
         draw_icon_frame_live_preview(ui, cache, theme, ffmpeg_custom);
     });
 
     ui.add_space(14.0);
 
-    // Card 1: Icon Frame customization
+    // Card 1: Icon Frame customization with 3 default sizes + Advanced custom
     card_frame(ui).show(ui, |ui| {
         let ic = &mut theme.icon_frame;
         ui.label(RichText::new("1. Khung nền cho Icon Desktop").size(15.5).strong());
@@ -68,6 +70,60 @@ pub fn show_icon_tab(
                         ui.selectable_value(&mut ic.source, src, src.label());
                     }
                 });
+
+            ui.add_space(8.0);
+
+            // 3 Default Sizes Matching Windows 11 Desktop Icon Sizes (+ Auto + Custom)
+            ui.horizontal_wrapped(|ui| {
+                ui.label(RichText::new("Kích thước khung:").strong());
+                for preset in [
+                    IconFrameSizePreset::Auto,
+                    IconFrameSizePreset::Small,
+                    IconFrameSizePreset::Medium,
+                    IconFrameSizePreset::Large,
+                    IconFrameSizePreset::Custom,
+                ] {
+                    let short = match preset {
+                        IconFrameSizePreset::Auto => "Tự động",
+                        IconFrameSizePreset::Small => "Nhỏ (Small)",
+                        IconFrameSizePreset::Medium => "Vừa (Medium)",
+                        IconFrameSizePreset::Large => "Lớn (Large)",
+                        IconFrameSizePreset::Custom => "Tùy chỉnh",
+                    };
+                    if ui.selectable_label(ic.size_preset == preset, short).clicked() {
+                        ic.size_preset = preset;
+                        if preset != IconFrameSizePreset::Custom {
+                            let (lw, lh, lr) = ic.resolved_logical_dimensions(
+                                cache.desktop_snap.icon_size,
+                            );
+                            ic.frame_width = lw;
+                            ic.frame_height = lh;
+                            ic.corner_radius = lr;
+                        }
+                    }
+                }
+            });
+            ui.label(
+                RichText::new(match ic.size_preset {
+                    IconFrameSizePreset::Auto => format!(
+                        "Tự động khớp theo cỡ icon Windows 11 hiện tại ({}) và tỷ lệ DPI ({:.0}%).",
+                        cache.desktop_snap.icon_size.label(),
+                        cache.desktop_snap.dpi_scale * 100.0
+                    ),
+                    IconFrameSizePreset::Small => "Cỡ mặc định cho icon Nhỏ (Small • 32px).".to_string(),
+                    IconFrameSizePreset::Medium => "Cỡ mặc định cho icon Vừa (Medium • 48px — mặc định Win11).".to_string(),
+                    IconFrameSizePreset::Large => "Cỡ mặc định cho icon Lớn (Large • 96px).".to_string(),
+                    IconFrameSizePreset::Custom => "Đang dùng kích thước thủ công trong mục Nâng cao bên dưới.".to_string(),
+                })
+                .size(12.0)
+                .color(subtle_text(dark)),
+            );
+
+            ui.add_space(6.0);
+            ui.checkbox(
+                &mut ic.include_label_area,
+                "Bao khung cả phần tên ứng dụng bên dưới icon",
+            );
 
             ui.add_space(8.0);
 
@@ -125,28 +181,42 @@ pub fn show_icon_tab(
             }
 
             ui.add_space(10.0);
-            egui::Grid::new("if_basic_grid")
-                .num_columns(2)
-                .spacing([14.0, 8.0])
+            egui::CollapsingHeader::new("Nâng cao: Kích thước cụ thể, góc bo, viền, đổ bóng & màu sắc")
+                .default_open(ic.size_preset == IconFrameSizePreset::Custom)
                 .show(ui, |ui| {
-                    ui.label("Chiều rộng khung:");
-                    ui.add(egui::Slider::new(&mut ic.frame_width, 40..=160).suffix(" px"));
-                    ui.end_row();
+                    egui::Grid::new("if_adv_size_grid")
+                        .num_columns(2)
+                        .spacing([14.0, 8.0])
+                        .show(ui, |ui| {
+                            ui.label("Chiều rộng cụ thể:");
+                            if ui
+                                .add(egui::Slider::new(&mut ic.frame_width, 32..=180).suffix(" px"))
+                                .changed()
+                            {
+                                ic.size_preset = IconFrameSizePreset::Custom;
+                            }
+                            ui.end_row();
 
-                    ui.label("Chiều cao khung:");
-                    ui.add(egui::Slider::new(&mut ic.frame_height, 40..=160).suffix(" px"));
-                    ui.end_row();
+                            ui.label("Chiều cao cụ thể:");
+                            if ui
+                                .add(egui::Slider::new(&mut ic.frame_height, 32..=180).suffix(" px"))
+                                .changed()
+                            {
+                                ic.size_preset = IconFrameSizePreset::Custom;
+                            }
+                            ui.end_row();
 
-                    ui.label("Bo tròn góc:");
-                    ui.add(egui::Slider::new(&mut ic.corner_radius, 0.0..=48.0).suffix(" px"));
-                    ui.end_row();
-                });
+                            ui.label("Bo tròn góc:");
+                            if ui
+                                .add(egui::Slider::new(&mut ic.corner_radius, 0.0..=56.0).suffix(" px"))
+                                .changed()
+                            {
+                                ic.size_preset = IconFrameSizePreset::Custom;
+                            }
+                            ui.end_row();
+                        });
 
-            ui.add_space(8.0);
-            egui::CollapsingHeader::new("Viền, đổ bóng, vị trí & điều chỉnh màu nâng cao")
-                .default_open(false)
-                .show(ui, |ui| {
-                    ui.checkbox(&mut ic.include_label_area, "Bao khung cả phần tên app bên dưới icon");
+                    ui.add_space(6.0);
                     ui.horizontal(|ui| {
                         ui.label("Tinh chỉnh vị trí:");
                         ui.add(egui::DragValue::new(&mut ic.offset_x).prefix("X: ").suffix(" px"));
@@ -181,7 +251,7 @@ pub fn show_icon_tab(
         let sa = &mut theme.shortcut_arrow;
         ui.label(RichText::new("2. Ẩn / Chỉnh sửa mũi tên Shortcut (góc trái dưới mỗi app)").size(15.5).strong());
         ui.label(
-            RichText::new("Ẩn hoàn toàn mũi tên shortcut hoặc thay bằng biểu tượng gọn gàng hơn.")
+            RichText::new("Ẩn hoàn toàn mũi tên shortcut (không bị ô đen trên Windows 11) hoặc thay bằng biểu tượng gọn gàng hơn.")
                 .size(12.5)
                 .color(subtle_text(dark)),
         );
@@ -207,7 +277,7 @@ pub fn show_icon_tab(
             }
             ShortcutArrowMode::Hidden => {
                 ui.label(
-                    RichText::new("Mũi tên nhỏ ở góc trái dưới mọi biểu tượng shortcut sẽ được ẩn hoàn toàn.")
+                    RichText::new("Mũi tên nhỏ ở góc trái dưới mọi biểu tượng shortcut sẽ được ẩn hoàn toàn (chuẩn ARGB 32-bit, không ô đen).")
                         .color(if dark {
                             egui::Color32::from_rgb(104, 198, 146)
                         } else {

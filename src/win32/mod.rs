@@ -1,4 +1,6 @@
+pub mod d3d11_video;
 pub mod desktop_engine;
+pub mod desktop_snapshot;
 pub mod installer;
 pub mod shortcut_arrow;
 pub mod tray;
