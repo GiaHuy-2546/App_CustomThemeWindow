@@ -19,7 +19,7 @@
 ## Tải về & Cài đặt (Bộ cài đặt chuẩn Windows 11 như Lively Wallpaper)
 
 1. Vào mục **[Releases (Bản phát hành mới nhất)](https://github.com/GiaHuy-2546/App_CustomThemeWindow/releases/latest)**.
-2. Tải tệp **`Win11ThemeStudio-Setup-v1.7.0.exe`** *(trình cài đặt hoàn chỉnh cho Windows 11)*.
+2. Tải tệp **`Win11ThemeStudio-Setup-v1.8.0.exe`** *(trình cài đặt hoàn chỉnh cho Windows 11)*.
 3. Nhấp đúp chạy trình cài đặt:
    - Chọn thư mục cài đặt (mặc định `%LocalAppData%\Programs\Win11ThemeStudio`, không cần quyền Admin để cài).
    - Tích chọn tạo biểu tượng ngoài **Desktop** và **Tự động chạy nền nhẹ cùng Windows 11** nếu muốn.
@@ -73,13 +73,11 @@ Sau khi bấm **Áp dụng lên Desktop**, bạn có thể **đóng cửa sổ S
 
 ---
 
-### 4. Ngăn kéo Icon kính mờ không màu 120 FPS (Cập nhật lớn ở v1.7.0!)
-- **Tối ưu mượt 120 FPS:** dùng bộ đệm `HBITMAP` + `base_bgra` cố định + cache từng ô icon/label + `UpdateLayeredWindowIndirect` theo vùng thay đổi (`dirty_rect`) — **< 0.25 ms** mỗi khung kéo/hover, **0.0% CPU** khi chờ!
-- **Kính mờ không màu phần cứng Windows 11** (`ACCENT_ENABLE_BLURBEHIND` + bo góc `SetWindowRgn`), tự động áp dụng **Khung Icon của Theme** lên từng icon trong Ngăn kéo và hỗ trợ **4 kiểu màu 1 chạm** (*Kính mờ không màu / Sáng mờ dịu / Tối mờ dịu / Kem ấm nhẹ*).
-- **Chỉ hiện ở nền Desktop theo mặc định** (thuộc sở hữu `Progman`, không đè lên trình duyệt/VS Code/game trừ khi bật *Luôn nổi trên tất cả ứng dụng*).
-- **Điều chỉnh mượt ngay bên ngoài không cần mở GUI:** nút **`− 52px +`** & **`Ctrl + Cuộn chuột`** đổi kích thước icon tức thì, **kéo góc dưới phải** co giãn kích thước vùng mờ, **`Ngang ↔ Dọc`**, **`+ Vùng`**, nháy đúp sửa tên vùng tiếng Việt (IME), gộp vùng không mất icon, kéo thả tự nhiên giữa các vùng.
-- **Chuột phải lên app giống hệt Windows 11 Desktop** (`IContextMenu` / `IContextMenu2` / `IContextMenu3` gốc + menu con *Ngăn kéo Icon*), dùng trực tiếp icon thật của Windows Shell.
-- **Nút bật/tắt nhanh độc lập** ngay trên thanh bên GUI (*Nền Desktop* / *Khung Icon* / *Ngăn kéo Icon*) giúp dùng riêng từng tính năng cực gọn.
+### 4. Ngăn kéo Icon kính mờ không màu mượt như điện thoại (v1.8.0)
+- **Bo góc sạch sẽ tuyệt đối (không nền xám thừa):** dùng trực tiếp bo góc phần cứng Windows 11 (`DWMWCP_ROUND` + `DWMWA_BORDER_COLOR = NONE` + `DwmExtendFrameIntoClientArea(-1)` + `ACCENT_ENABLE_BLURBEHIND`, **không dùng `SetWindowRgn`**), còn nút rìa hình thang vẽ thuần anti-aliased `UpdateLayeredWindow` cực nét.
+- **Mở tức thì (`< 3 ms`) + hiệu ứng rõ / mờ dần (`Fade-In / Fade-Out`):** nạp sẵn font & icon thật ở luồng nền khi daemon khởi động, giữ cache nóng trong RAM để lâu rồi bấm lại vẫn mượt tức thì, fade bằng `SourceConstantAlpha` GPU (`0.0% CPU` khi chờ).
+- **Quản lý vùng hoàn toàn ngoài Desktop & đổi tên mượt hỗ trợ tiếng Việt IME:** ô nhập tên vùng chạy bằng cửa sổ `WS_POPUP` riêng (hiển thị rõ, không bị lỗi ẩn/mất chữ trên `UpdateLayeredWindow`), bấm nút **`Sửa`** cạnh tên vùng (hoặc nháy đúp / chuột phải) để đổi tên ngay; Studio GUI không còn ghi đè làm xáo trộn vùng của bạn.
+- **Chỉ hiện ở nền Desktop theo mặc định**, thanh chỉnh nhanh **`− 52px +`**, **`Ctrl + Cuộn chuột`**, kéo góc dưới phải co giãn vùng, **`Ngang ↔ Dọc`**, **`+ Vùng`**, chuột phải mở **menu Windows 11 gốc** (`IContextMenu2/3`).
 
 ---
 

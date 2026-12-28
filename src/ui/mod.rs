@@ -175,6 +175,16 @@ impl StudioApp {
         }
     }
 
+    fn save_drawer_preserving_external_zones(&mut self) {
+        // CRITICAL: Never overwrite the user's live zones arranged outside in the daemon!
+        if let Ok(raw) = std::fs::read_to_string(&self.manager.settings_path) {
+            if let Ok(disk_settings) = serde_json::from_str::<crate::theme::AppSettings>(&raw) {
+                self.manager.settings.icon_drawer.zones = disk_settings.icon_drawer.zones;
+            }
+        }
+        let _ = self.manager.save_settings();
+    }
+
     fn set_status(&mut self, msg: impl Into<String>, is_err: bool) {
         self.status_msg = msg.into();
         self.status_is_error = is_err;
@@ -440,7 +450,7 @@ impl eframe::App for StudioApp {
                             let mut drawer_on = self.manager.settings.icon_drawer.enabled;
                             if toggle_row(ui, "Ngăn kéo Icon", &mut drawer_on) {
                                 self.manager.settings.icon_drawer.enabled = drawer_on;
-                                let _ = self.manager.save_settings();
+                                self.save_drawer_preserving_external_zones();
                                 if is_daemon_running() {
                                     let _ = reload_daemon_drawer();
                                 } else if drawer_on {
@@ -667,7 +677,7 @@ impl eframe::App for StudioApp {
                                     self.manager.settings.ffmpeg_path.as_deref(),
                                 );
                                 if d_act.save_and_reload {
-                                    let _ = self.manager.save_settings();
+                                    self.save_drawer_preserving_external_zones();
                                     if is_daemon_running() {
                                         let _ = reload_daemon_drawer();
                                     } else if self.manager.settings.icon_drawer.enabled {
@@ -676,7 +686,7 @@ impl eframe::App for StudioApp {
                                         let _ = crate::win32::desktop_snapshot::set_real_desktop_icons_visible(true);
                                     }
                                     self.set_status(
-                                        "Đã lưu & áp dụng Ngăn kéo Icon (tối ưu nền siêu nhẹ).",
+                                        "Đã lưu & áp dụng Ngăn kéo Icon (giữ nguyên toàn bộ vùng bạn đã xếp ngoài Desktop).",
                                         false,
                                     );
                                 }
@@ -684,7 +694,7 @@ impl eframe::App for StudioApp {
                                     if !self.manager.settings.icon_drawer.enabled {
                                         self.manager.settings.icon_drawer.enabled = true;
                                     }
-                                    let _ = self.manager.save_settings();
+                                    self.save_drawer_preserving_external_zones();
                                     if is_daemon_running() {
                                         let _ = reload_daemon_drawer();
                                         std::thread::sleep(std::time::Duration::from_millis(120));
@@ -698,7 +708,7 @@ impl eframe::App for StudioApp {
                                     let next_vis = !crate::win32::desktop_snapshot::are_real_desktop_icons_visible();
                                     self.manager.settings.icon_drawer.hide_real_desktop_icons = !next_vis;
                                     let _ = crate::win32::desktop_snapshot::set_real_desktop_icons_visible(next_vis);
-                                    let _ = self.manager.save_settings();
+                                    self.save_drawer_preserving_external_zones();
                                     if is_daemon_running() {
                                         let _ = reload_daemon_drawer();
                                     }

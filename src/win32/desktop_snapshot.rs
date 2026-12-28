@@ -1025,6 +1025,73 @@ fn resize_icon_square(img: RgbaImage, desired_px: u32) -> RgbaImage {
     }
 }
 
+/// Ultra-fast (< 0.4ms) read of Desktop item names ONLY (no icon extraction!) so the Icon Drawer
+/// can detect added/deleted files instantaneously on reopen without any lag or delay.
+pub fn query_desktop_item_names_fast() -> Vec<String> {
+    let mut names = Vec::new();
+    let Some((_parent, lv)) = find_desktop_listview_readonly() else {
+        return names;
+    };
+    unsafe {
+        let count = SendMessageW(lv, LVM_GETITEMCOUNT, 0, 0) as i32;
+        if count <= 0 || count > 512 {
+            return names;
+        }
+        let mut pid: u32 = 0;
+        GetWindowThreadProcessId(lv, &mut pid);
+        if pid == 0 {
+            return names;
+        }
+        let hp = OpenProcess(
+            PROCESS_VM_OPERATION | PROCESS_VM_READ | PROCESS_VM_WRITE,
+            0,
+            pid,
+        );
+        if hp.is_null() {
+            return names;
+        }
+        let lvi_sz = std::mem::size_of::<LvItemW>();
+        let text_chars: usize = 128;
+        let remote_base = VirtualAllocEx(
+            hp,
+            std::ptr::null(),
+            lvi_sz + text_chars * 2,
+            MEM_COMMIT | MEM_RESERVE,
+            PAGE_READWRITE,
+        );
+        if !remote_base.is_null() {
+            let remote_lvi = remote_base;
+            let remote_text = (remote_base as usize + lvi_sz) as *mut u16;
+            for i in 0..count {
+                let mut lvi: LvItemW = std::mem::zeroed();
+                lvi.i_sub_item = 0;
+                lvi.psz_text = remote_text;
+                lvi.cch_text_max = text_chars as i32;
+                let mut w = 0usize;
+                if WriteProcessMemory(hp, remote_lvi, &lvi as *const _ as *const c_void, lvi_sz, &mut w) == 0 {
+                    continue;
+                }
+                let got_len = SendMessageW(lv, LVM_GETITEMTEXTW, i as WPARAM, remote_lvi as LPARAM) as usize;
+                if got_len == 0 || got_len >= text_chars {
+                    continue;
+                }
+                let mut buf = vec![0u16; got_len];
+                let mut rd = 0usize;
+                if ReadProcessMemory(hp, remote_text as *const c_void, buf.as_mut_ptr() as *mut c_void, got_len * 2, &mut rd) != 0 {
+                    let s = String::from_utf16_lossy(&buf).trim_end_matches('\0').trim().to_string();
+                    if !s.is_empty() {
+                        names.push(s);
+                    }
+                }
+            }
+            VirtualFreeEx(hp, remote_base, 0, MEM_RELEASE);
+        }
+        CloseHandle(hp);
+    }
+    names.sort();
+    names
+}
+
 /// Enumerate all real Desktop items (files, shortcuts, folders, Recycle Bin, This PC, etc.)
 /// even when the real desktop `SysListView32` is hidden!
 pub fn enumerate_real_desktop_items(desired_icon_px: u32) -> Vec<RealDesktopItem> {

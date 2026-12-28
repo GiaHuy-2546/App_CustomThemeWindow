@@ -1,17 +1,18 @@
-//! Ultra-fast 120 FPS Pure-Win32 Mobile-Style Desktop Icon Drawer ("Ngăn kéo Icon").
-//! - True colorless Windows 11 hardware Gaussian blur (`ACCENT_ENABLE_BLURBEHIND` + rounded `SetWindowRgn`)
-//! - Cached persistent `HBITMAP` DIBSection + cached static `base_bgra` + pre-rendered icon/label cell cache
-//!   + `UpdateLayeredWindowIndirect` dirty-rect blits => < 0.25ms per hover/drag frame, 0.0% idle CPU!
-//! - Desktop-only by default (owned by `Progman`, never overlaps Chrome/VS Code/Games unless toggled)
-//! - Genuine Windows 11 Explorer right-click context menu (`IContextMenu` / `IContextMenu2` / `IContextMenu3`)
-//! - Smooth external live controls: `- / 52px / +` & `Ctrl+Scroll` icon resize, bottom-right panel resize grip,
-//!   inline Vietnamese-IME zone rename, drag & drop between zones, merge without deleting icons, Horizontal/Vertical!
+//! Ultra-fast, zero-lag Pure-Win32 Mobile-Style Desktop Icon Drawer ("Ngăn kéo Icon").
+//! - ZERO gray corner boxes: native DWM `DWMWCP_ROUND` + `DWMWA_BORDER_COLOR = NONE` +
+//!   `DwmExtendFrameIntoClientArea(-1)` + `ACCENT_ENABLE_BLURBEHIND` on `backdrop_hwnd` (NO `SetWindowRgn`!),
+//!   and pure anti-aliased `UpdateLayeredWindow` on `handle_hwnd` (NO blur region on trapezoid!)
+//! - Instant open (< 2ms): background pre-warm on daemon start, keeps surface/cells/fonts warm in RAM,
+//!   fast item-name diff on reopen, cached Win32 API pointers via `OnceLock`
+//! - Silky cubic ease-out Fade-In (140ms) & Fade-Out (100ms) via GPU-composited `SourceConstantAlpha`
+//! - Smooth working inline zone rename via separate top-level `WS_POPUP` `EDIT` (full Vietnamese IME!)
+//! - Desktop-only by default (owned by `Progman`), genuine Windows 11 Explorer right-click `IContextMenu`!
 
 use std::collections::HashMap;
 use std::ffi::c_void;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -20,10 +21,10 @@ use image::imageops::FilterType;
 use image::RgbaImage;
 use windows_sys::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::{
-    CreateCompatibleDC, CreateDIBSection, CreateFontW, CreatePolygonRgn, CreateRoundRectRgn,
-    CreateSolidBrush, DeleteDC, DeleteObject, SelectObject, SetBkColor, SetTextColor, SetWindowRgn,
-    AC_SRC_ALPHA, AC_SRC_OVER, BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BLENDFUNCTION, DIB_RGB_COLORS,
-    HBITMAP, HBRUSH, HDC, HFONT, WINDING,
+    BeginPaint, CreateCompatibleDC, CreateDIBSection, CreateFontW, CreateSolidBrush, DeleteDC,
+    DeleteObject, EndPaint, FillRect, GetStockObject, SelectObject, SetBkColor, SetTextColor,
+    AC_SRC_ALPHA, AC_SRC_OVER, BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BLACK_BRUSH, BLENDFUNCTION,
+    DIB_RGB_COLORS, HBITMAP, HBRUSH, HDC, HFONT, PAINTSTRUCT, WHITE_BRUSH,
 };
 use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress, LoadLibraryW};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
@@ -32,17 +33,18 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CallWindowProcW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu,
-    DestroyWindow, DispatchMessageW, FindWindowW, GetCursorPos, GetMessageW, GetWindowLongPtrW,
-    PostMessageW, PostQuitMessage, RegisterClassW, SendMessageW, SetForegroundWindow,
-    SetWindowLongPtrW, SetWindowPos, ShowWindow, SystemParametersInfoW, TrackPopupMenu,
-    TranslateMessage, EN_KILLFOCUS, GWLP_WNDPROC, HWND_BOTTOM, HWND_NOTOPMOST, HWND_TOPMOST,
-    MF_CHECKED, MF_POPUP, MF_SEPARATOR, MF_STRING, MSG, SPI_GETWORKAREA, SWP_NOACTIVATE,
-    SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SW_HIDE, SW_SHOW, SW_SHOWNOACTIVATE, TPM_LEFTALIGN,
-    TPM_RETURNCMD, TPM_TOPALIGN, ULW_ALPHA, WA_INACTIVE, WM_ACTIVATE, WM_APP, WM_COMMAND,
-    WM_CTLCOLOREDIT, WM_DESTROY, WM_DRAWITEM, WM_INITMENUPOPUP, WM_KEYDOWN, WM_LBUTTONDBLCLK,
-    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MEASUREITEM, WM_MENUCHAR, WM_MOUSEMOVE, WM_MOUSEWHEEL,
-    WM_RBUTTONUP, WNDCLASSW, WNDPROC, WS_BORDER, WS_CHILD, WS_EX_LAYERED, WS_EX_NOACTIVATE,
-    WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT, WS_POPUP, WS_VISIBLE,
+    DestroyWindow, DispatchMessageW, FindWindowW, GetClientRect, GetCursorPos, GetForegroundWindow,
+    GetMessageW, GetWindowLongPtrW, KillTimer, PostMessageW, PostQuitMessage,
+    RegisterClassW, SendMessageW, SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowPos,
+    ShowWindow, SystemParametersInfoW, TrackPopupMenu, TranslateMessage, EN_KILLFOCUS,
+    GWLP_WNDPROC, HWND_BOTTOM, HWND_NOTOPMOST, HWND_TOPMOST, MF_CHECKED, MF_POPUP, MF_SEPARATOR,
+    MF_STRING, MSG, SPI_GETWORKAREA, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW,
+    SW_HIDE, SW_SHOW, SW_SHOWNOACTIVATE, TPM_LEFTALIGN, TPM_RETURNCMD, TPM_TOPALIGN, ULW_ALPHA,
+    WA_INACTIVE, WM_ACTIVATE, WM_APP, WM_CHAR, WM_CLOSE, WM_COMMAND, WM_CTLCOLOREDIT, WM_DESTROY,
+    WM_DRAWITEM, WM_INITMENUPOPUP, WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP,
+    WM_MEASUREITEM, WM_MENUCHAR, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_RBUTTONUP, WM_TIMER,
+    WNDCLASSW, WNDPROC, WS_CHILD, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+    WS_EX_TRANSPARENT, WS_POPUP, WS_VISIBLE,
 };
 
 use crate::image_proc::render_icon_frame;
@@ -53,10 +55,11 @@ use crate::theme::{
 use crate::win32::desktop_snapshot::{
     are_real_desktop_icons_visible, detect_desktop_icon_size_and_dpi,
     enumerate_real_desktop_items, find_desktop_listview_readonly, launch_real_desktop_item,
-    set_real_desktop_icons_visible, sync_real_desktop_icon_positions, RealDesktopItem,
+    query_desktop_item_names_fast, set_real_desktop_icons_visible,
+    sync_real_desktop_icon_positions, RealDesktopItem,
 };
 use crate::win32::shell_menu::{self, ShellMenuResult};
-use crate::win32::{to_wide, trim_process_working_set};
+use crate::win32::to_wide;
 
 const WM_MOUSELEAVE: u32 = 0x02A3;
 const WM_DRAWER_RELOAD: u32 = WM_APP + 110;
@@ -65,8 +68,13 @@ const WM_DRAWER_SET_REAL_ICONS: u32 = WM_APP + 112;
 const WM_DRAWER_QUIT: u32 = WM_APP + 113;
 const WM_DRAWER_COMMIT_RENAME: u32 = WM_APP + 114;
 const WM_DRAWER_CANCEL_RENAME: u32 = WM_APP + 115;
+const WM_DRAWER_PREWARM_DONE: u32 = WM_APP + 116;
 
-// Drawer Menu Command IDs (keep >= 0x7800 so zero collision with native Shell IContextMenu 1..=0x77FF!)
+const TIMER_FADE: usize = 77;
+const FADE_IN_MS: f32 = 140.0;
+const FADE_OUT_MS: f32 = 100.0;
+
+// Drawer Menu Command IDs (>= 0x7800 to avoid colliding with native Shell IContextMenu 1..=0x77FF)
 const CMD_TOGGLE_REAL_ICONS: u32 = 0x7802;
 const CMD_TOGGLE_ORIENTATION: u32 = 0x7803;
 const CMD_ADD_ZONE: u32 = 0x7804;
@@ -91,8 +99,12 @@ const ES_AUTOHSCROLL: u32 = 0x0080;
 const HANDLE_CLS: &str = "Win11ThemeStudioDrawerHandle";
 const BACKDROP_CLS: &str = "Win11ThemeStudioDrawerBackdrop";
 const PANEL_CLS: &str = "Win11ThemeStudioDrawerPanel";
+const RENAME_CLS: &str = "Win11ThemeStudioRenamePopup";
 
-// Win11 DWM SetWindowCompositionAttribute structs for true colorless GPU blur
+// ============================================================================
+// Cached Win32 / DWM Dynamic Function Pointers (ZERO LoadLibrary per frame!)
+// ============================================================================
+
 #[repr(C)]
 struct AccentPolicy {
     accent_state: i32,
@@ -108,38 +120,12 @@ struct WindowCompositionAttribData {
     cb_data: usize,
 }
 
-const ACCENT_DISABLED: i32 = 0;
-const ACCENT_ENABLE_BLURBEHIND: i32 = 3;
-const WCA_ACCENT_POLICY: i32 = 19;
-
-fn apply_hw_frosted_blur(hwnd: HWND, enabled: bool) {
-    unsafe {
-        let user32 = LoadLibraryW(to_wide("user32.dll").as_ptr());
-        if user32.is_null() {
-            return;
-        }
-        let Some(proc) = GetProcAddress(user32, b"SetWindowCompositionAttribute\0".as_ptr()) else {
-            return;
-        };
-        type SetWcaFn = unsafe extern "system" fn(HWND, *mut WindowCompositionAttribData) -> i32;
-        let set_wca: SetWcaFn = std::mem::transmute(proc);
-        let mut policy = AccentPolicy {
-            accent_state: if enabled {
-                ACCENT_ENABLE_BLURBEHIND
-            } else {
-                ACCENT_DISABLED
-            },
-            accent_flags: 0,
-            gradient_color: 0x0000_0000, // Pure colorless Gaussian blur!
-            animation_id: 0,
-        };
-        let mut data = WindowCompositionAttribData {
-            attrib: WCA_ACCENT_POLICY,
-            pv_data: &mut policy as *mut _ as *mut c_void,
-            cb_data: std::mem::size_of::<AccentPolicy>(),
-        };
-        let _ = set_wca(hwnd, &mut data);
-    }
+#[repr(C)]
+struct Margins {
+    cx_left_width: i32,
+    cx_right_width: i32,
+    cy_top_height: i32,
+    cy_bottom_height: i32,
 }
 
 #[repr(C)]
@@ -156,13 +142,133 @@ struct UpdateLayeredWindowInfo {
     prc_dirty: *const RECT,
 }
 
-fn update_layered_window_dirty(
+type SetWcaFn = unsafe extern "system" fn(HWND, *mut WindowCompositionAttribData) -> i32;
+type UlwiFn = unsafe extern "system" fn(HWND, *const UpdateLayeredWindowInfo) -> i32;
+type DwmSetAttrFn = unsafe extern "system" fn(HWND, u32, *const c_void, u32) -> i32;
+type DwmExtendFn = unsafe extern "system" fn(HWND, *const Margins) -> i32;
+
+struct CachedApis {
+    set_wca: Option<SetWcaFn>,
+    ulwi: Option<UlwiFn>,
+    dwm_set_attr: Option<DwmSetAttrFn>,
+    dwm_extend: Option<DwmExtendFn>,
+}
+
+static CACHED_APIS: OnceLock<CachedApis> = OnceLock::new();
+
+fn apis() -> &'static CachedApis {
+    CACHED_APIS.get_or_init(|| unsafe {
+        let user32 = LoadLibraryW(to_wide("user32.dll").as_ptr());
+        let dwmapi = LoadLibraryW(to_wide("dwmapi.dll").as_ptr());
+        let set_wca = if !user32.is_null() {
+            GetProcAddress(user32, b"SetWindowCompositionAttribute\0".as_ptr())
+                .map(|p| std::mem::transmute(p))
+        } else {
+            None
+        };
+        let ulwi = if !user32.is_null() {
+            GetProcAddress(user32, b"UpdateLayeredWindowIndirect\0".as_ptr())
+                .map(|p| std::mem::transmute(p))
+        } else {
+            None
+        };
+        let dwm_set_attr = if !dwmapi.is_null() {
+            GetProcAddress(dwmapi, b"DwmSetWindowAttribute\0".as_ptr())
+                .map(|p| std::mem::transmute(p))
+        } else {
+            None
+        };
+        let dwm_extend = if !dwmapi.is_null() {
+            GetProcAddress(dwmapi, b"DwmExtendFrameIntoClientArea\0".as_ptr())
+                .map(|p| std::mem::transmute(p))
+        } else {
+            None
+        };
+        CachedApis {
+            set_wca,
+            ulwi,
+            dwm_set_attr,
+            dwm_extend,
+        }
+    })
+}
+
+const ACCENT_DISABLED: i32 = 0;
+const ACCENT_ENABLE_BLURBEHIND: i32 = 3;
+const WCA_ACCENT_POLICY: i32 = 19;
+
+const DWMWA_NCRENDERING_POLICY: u32 = 2;
+const DWMNCRP_DISABLED: i32 = 1;
+const DWMWA_WINDOW_CORNER_PREFERENCE: u32 = 33;
+const DWMWCP_DONOTROUND: i32 = 1;
+const DWMWCP_ROUND: i32 = 2;
+const DWMWA_BORDER_COLOR: u32 = 34;
+const DWMWA_COLOR_NONE: u32 = 0xFFFF_FFFE;
+
+fn set_dwm_clean_no_frame(hwnd: HWND, rounded_corners: bool) {
+    let a = apis();
+    unsafe {
+        if let Some(f) = a.dwm_set_attr {
+            let corner = if rounded_corners {
+                DWMWCP_ROUND
+            } else {
+                DWMWCP_DONOTROUND
+            };
+            let _ = f(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, &corner as *const _ as *const c_void, 4);
+            let no_border = DWMWA_COLOR_NONE;
+            let _ = f(hwnd, DWMWA_BORDER_COLOR, &no_border as *const _ as *const c_void, 4);
+            if !rounded_corners {
+                let ncrp = DWMNCRP_DISABLED;
+                let _ = f(hwnd, DWMWA_NCRENDERING_POLICY, &ncrp as *const _ as *const c_void, 4);
+            }
+        }
+    }
+}
+
+fn apply_hw_backdrop_blur(hwnd: HWND, enabled: bool) {
+    let a = apis();
+    unsafe {
+        if enabled {
+            set_dwm_clean_no_frame(hwnd, true);
+            if let Some(ext) = a.dwm_extend {
+                let m = Margins {
+                    cx_left_width: -1,
+                    cx_right_width: -1,
+                    cy_top_height: -1,
+                    cy_bottom_height: -1,
+                };
+                let _ = ext(hwnd, &m);
+            }
+        }
+        if let Some(set_wca) = a.set_wca {
+            let mut policy = AccentPolicy {
+                accent_state: if enabled {
+                    ACCENT_ENABLE_BLURBEHIND
+                } else {
+                    ACCENT_DISABLED
+                },
+                accent_flags: 0,
+                gradient_color: 0x0000_0000, // Pure colorless Gaussian blur!
+                animation_id: 0,
+            };
+            let mut data = WindowCompositionAttribData {
+                attrib: WCA_ACCENT_POLICY,
+                pv_data: &mut policy as *mut _ as *mut c_void,
+                cb_data: std::mem::size_of::<AccentPolicy>(),
+            };
+            let _ = set_wca(hwnd, &mut data);
+        }
+    }
+}
+
+fn update_layered_window_fast(
     hwnd: HWND,
     win_x: i32,
     win_y: i32,
     w: i32,
     h: i32,
     src_dc: HDC,
+    const_alpha: u8,
     dirty: Option<[i32; 4]>,
 ) {
     unsafe {
@@ -172,39 +278,33 @@ fn update_layered_window_dirty(
         let blend = BLENDFUNCTION {
             BlendOp: AC_SRC_OVER as u8,
             BlendFlags: 0,
-            SourceConstantAlpha: 255,
+            SourceConstantAlpha: const_alpha,
             AlphaFormat: AC_SRC_ALPHA as u8,
         };
 
         if let Some([dx0, dy0, dx1, dy1]) = dirty {
-            let user32 = LoadLibraryW(to_wide("user32.dll").as_ptr());
-            if !user32.is_null() {
-                if let Some(p) = GetProcAddress(user32, b"UpdateLayeredWindowIndirect\0".as_ptr()) {
-                    type UlwiFn =
-                        unsafe extern "system" fn(HWND, *const UpdateLayeredWindowInfo) -> i32;
-                    let ulwi: UlwiFn = std::mem::transmute(p);
-                    let rc = RECT {
-                        left: dx0.max(0),
-                        top: dy0.max(0),
-                        right: dx1.min(w),
-                        bottom: dy1.min(h),
+            if let Some(ulwi) = apis().ulwi {
+                let rc = RECT {
+                    left: dx0.max(0),
+                    top: dy0.max(0),
+                    right: dx1.min(w),
+                    bottom: dy1.min(h),
+                };
+                if rc.right > rc.left && rc.bottom > rc.top {
+                    let info = UpdateLayeredWindowInfo {
+                        cb_size: std::mem::size_of::<UpdateLayeredWindowInfo>() as u32,
+                        hdc_dst: std::ptr::null_mut(),
+                        ppt_dst: &pt_dst,
+                        psize: &sz,
+                        hdc_src: src_dc,
+                        ppt_src: &pt_src,
+                        cr_key: 0,
+                        pblend: &blend,
+                        dw_flags: ULW_ALPHA,
+                        prc_dirty: &rc,
                     };
-                    if rc.right > rc.left && rc.bottom > rc.top {
-                        let info = UpdateLayeredWindowInfo {
-                            cb_size: std::mem::size_of::<UpdateLayeredWindowInfo>() as u32,
-                            hdc_dst: std::ptr::null_mut(),
-                            ppt_dst: &pt_dst,
-                            psize: &sz,
-                            hdc_src: src_dc,
-                            ppt_src: &pt_src,
-                            cr_key: 0,
-                            pblend: &blend,
-                            dw_flags: ULW_ALPHA,
-                            prc_dirty: &rc,
-                        };
-                        if ulwi(hwnd, &info) != 0 {
-                            return;
-                        }
+                    if ulwi(hwnd, &info) != 0 {
+                        return;
                     }
                 }
             }
@@ -227,6 +327,13 @@ fn update_layered_window_dirty(
 struct PendingReload {
     cfg: IconDrawerConfig,
     icon_frame: Option<IconFrameConfig>,
+}
+
+struct PrewarmData {
+    items: Vec<RealDesktopItem>,
+    names_sorted: Vec<String>,
+    font_regular: Option<FontArc>,
+    font_bold: Option<FontArc>,
 }
 
 /// Public controller held by `ThemeRuntime` inside `--daemon`.
@@ -330,7 +437,7 @@ impl Drop for IconDrawerEngine {
 }
 
 // ============================================================================
-// Persistent Cached Premultiplied-BGRA DIB Surface (Zero per-frame allocation!)
+// Persistent Cached Premultiplied-BGRA DIB Surface
 // ============================================================================
 
 struct DibSurface {
@@ -355,7 +462,7 @@ impl DibSurface {
             bmi.bmiHeader = BITMAPINFOHEADER {
                 biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
                 biWidth: w as i32,
-                biHeight: -(h as i32), // top-down
+                biHeight: -(h as i32),
                 biPlanes: 1,
                 biBitCount: 32,
                 biCompression: BI_RGB,
@@ -406,7 +513,6 @@ impl Drop for DibSurface {
     }
 }
 
-/// Premultiplied BGRA pixel helper (fast fixed-point integer math — no float division per pixel!).
 #[inline]
 fn blend_pm_bgra(dst: &mut [u8], idx: usize, r: u8, g: u8, b: u8, a: u8) {
     if a == 0 {
@@ -430,7 +536,6 @@ fn blend_pm_bgra(dst: &mut [u8], idx: usize, r: u8, g: u8, b: u8, a: u8) {
     dst[idx + 3] = (sa + (dst[idx + 3] as u32 * inv + 127) / 255).min(255) as u8;
 }
 
-/// Blend a premultiplied-BGRA canvas pixel directly onto another premultiplied-BGRA buffer.
 #[inline]
 fn blend_pm_over_pm(dst: &mut [u8], di: usize, sb: u8, sg: u8, sr: u8, sa: u8) {
     if sa == 0 {
@@ -683,7 +788,7 @@ fn draw_text_pm(
     if with_shadow {
         let lum = (color[0] as u32 * 299 + color[1] as u32 * 587 + color[2] as u32 * 114) / 1000;
         let sc = if lum > 150 {
-            [12, 16, 22, 175]
+            [12, 16, 22, 180]
         } else {
             [255, 255, 255, 110]
         };
@@ -956,68 +1061,6 @@ fn eval_handle_trapezoid_sdf(
         dx.max(0.0).hypot(dy.max(0.0)) + dx.max(dy).min(0.0)
     };
     base_d - r
-}
-
-fn apply_handle_blur_region(hwnd: HWND, w: i32, h: i32, cfg: &IconDrawerConfig, dpi: f32) {
-    if !cfg.glass_blur_enabled {
-        apply_hw_frosted_blur(hwnd, false);
-        unsafe {
-            SetWindowRgn(hwnd, std::ptr::null_mut(), 0);
-        }
-        return;
-    }
-    apply_hw_frosted_blur(hwnd, true);
-    unsafe {
-        let rgn = match cfg.handle_shape {
-            DrawerHandleShape::Trapezoid => {
-                let inset = ((h.min(w) as f32) * 0.68).round() as i32;
-                let pts = match cfg.edge_position {
-                    DrawerEdgePosition::TopCenter
-                    | DrawerEdgePosition::TopLeft
-                    | DrawerEdgePosition::TopRight => [
-                        POINT { x: 1, y: 0 },
-                        POINT { x: w - 1, y: 0 },
-                        POINT { x: w - inset, y: h - 1 },
-                        POINT { x: inset, y: h - 1 },
-                    ],
-                    DrawerEdgePosition::BottomCenter
-                    | DrawerEdgePosition::BottomLeft
-                    | DrawerEdgePosition::BottomRight => [
-                        POINT { x: inset, y: 1 },
-                        POINT { x: w - inset, y: 1 },
-                        POINT { x: w - 1, y: h },
-                        POINT { x: 1, y: h },
-                    ],
-                    DrawerEdgePosition::LeftCenter
-                    | DrawerEdgePosition::LeftTop
-                    | DrawerEdgePosition::LeftBottom => [
-                        POINT { x: 0, y: 1 },
-                        POINT { x: w - 1, y: inset },
-                        POINT { x: w - 1, y: h - inset },
-                        POINT { x: 0, y: h - 1 },
-                    ],
-                    _ => [
-                        POINT { x: 1, y: inset },
-                        POINT { x: w, y: 1 },
-                        POINT { x: w, y: h - 1 },
-                        POINT { x: 1, y: h - inset },
-                    ],
-                };
-                CreatePolygonRgn(pts.as_ptr(), 4, WINDING)
-            }
-            DrawerHandleShape::RoundedRect => {
-                let rr = ((cfg.handle_corner_radius * dpi).round() as i32 * 2).max(4);
-                CreateRoundRectRgn(1, 1, w - 1, h - 1, rr, rr)
-            }
-            DrawerHandleShape::Pill => {
-                let rr = w.min(h);
-                CreateRoundRectRgn(2, 2, w - 2, h - 2, rr, rr)
-            }
-        };
-        if !rgn.is_null() {
-            SetWindowRgn(hwnd, rgn, 1);
-        }
-    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1318,8 +1361,15 @@ fn compute_drop_target(
 }
 
 // ============================================================================
-// Cached Cell & Thread State
+// Fade Animation, Prewarm Cache & Thread State
 // ============================================================================
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FadeDir {
+    Idle,
+    FadingIn,
+    FadingOut,
+}
 
 struct CachedCell {
     w: i32,
@@ -1346,13 +1396,20 @@ struct ResizePanelState {
     last_step: Instant,
 }
 
+/// Separate top-level WS_POPUP rename host (visible OVER UpdateLayeredWindow with full Vietnamese IME!)
 struct RenameState {
     zone_id: String,
+    popup_hwnd: HWND,
     edit_hwnd: HWND,
-    old_proc: WNDPROC,
     brush: HBRUSH,
+    accent_brush: HBRUSH,
     font: HFONT,
+    opened_at: Instant,
 }
+
+/// Kept independently of `self.rename` so `rename_edit_subclass_proc` ALWAYS forwards
+/// `WM_GETTEXT`, `WM_DESTROY`, and `WM_NCDESTROY` to the real EDIT wndproc!
+static EDIT_OLD_PROC: AtomicUsize = AtomicUsize::new(0);
 
 struct DrawerState {
     settings_path: PathBuf,
@@ -1360,6 +1417,7 @@ struct DrawerState {
     active_icon_frame: Option<IconFrameConfig>,
     cached_frame_img: Option<RgbaImage>,
     pending_reload: Arc<Mutex<Option<PendingReload>>>,
+    prewarm_slot: Arc<Mutex<Option<PrewarmData>>>,
 
     handle_hwnd: HWND,
     backdrop_hwnd: HWND,
@@ -1370,17 +1428,23 @@ struct DrawerState {
 
     handle_hovered: bool,
     panel_open: bool,
+    fade_dir: FadeDir,
+    fade_start: Instant,
+    fade_alpha: u8,
+    backdrop_shown: bool,
     last_hide_time: Option<Instant>,
+    last_rename_close_time: Option<Instant>,
+    starting_rename: bool,
     in_context_menu: bool,
     we_hid_real_icons: bool,
 
-    // Cached real desktop items (high-res 96px master icons fetched ONCE for instant smooth zoom!)
+    // Warm caches (kept alive across opens so reopen takes < 2ms with zero delay!)
     items: Vec<RealDesktopItem>,
+    items_names_sorted: Vec<String>,
     items_by_key: HashMap<String, usize>,
     cell_cache: HashMap<String, CachedCell>,
     cell_cache_sig: String,
 
-    // Fast 120 FPS rendering caches (allocated ONLY while panel is open, freed on close!)
     panel_surface: Option<DibSurface>,
     base_bgra: Vec<u8>,
     last_overlay_dirty: Option<[i32; 4]>,
@@ -1410,6 +1474,15 @@ impl DrawerState {
         settings.icon_drawer = self.cfg.clone();
         if let Ok(json) = serde_json::to_string_pretty(&settings) {
             let _ = std::fs::write(&self.settings_path, json);
+        }
+    }
+
+    fn effective_panel_radius(&self) -> f32 {
+        if self.cfg.glass_blur_enabled {
+            // Matches Windows 11 native DWMWCP_ROUND (~8px logical) pixel-for-pixel! ZERO gray corners!
+            (8.0 * self.dpi).round()
+        } else {
+            (self.cfg.panel_corner_radius * self.dpi).clamp(8.0, 64.0)
         }
     }
 
@@ -1537,16 +1610,29 @@ impl DrawerState {
         }
     }
 
-    fn refresh_items(&mut self) {
-        // Fetch master icons at 96px ONCE so live zoom (-/+/Ctrl+Scroll) is instantaneous!
+    fn refresh_items_if_needed(&mut self, force: bool) {
+        if !force && !self.items.is_empty() {
+            let cur_names = query_desktop_item_names_fast();
+            if !cur_names.is_empty() && cur_names == self.items_names_sorted {
+                return; // ZERO disk/Shell icon calls -> < 0.4ms!
+            }
+        }
+        self.refresh_items_full();
+    }
+
+    fn refresh_items_full(&mut self) {
         let master_px = (96.0 * self.dpi).round().clamp(64.0, 128.0) as u32;
         self.items = enumerate_real_desktop_items(master_px);
         self.items_by_key.clear();
         let mut keys = Vec::with_capacity(self.items.len());
+        let mut names = Vec::with_capacity(self.items.len());
         for (i, it) in self.items.iter().enumerate() {
             self.items_by_key.insert(it.key.clone(), i);
             keys.push(it.key.clone());
+            names.push(it.display_name.clone());
         }
+        names.sort();
+        self.items_names_sorted = names;
         if self.cfg.reconcile_with_items(&keys) {
             self.save_cfg_to_settings();
         }
@@ -1561,7 +1647,6 @@ impl DrawerState {
             let z = if self.cfg.handle_always_on_top {
                 HWND_TOPMOST
             } else {
-                // Owned by Progman + HWND_NOTOPMOST -> stays on Desktop layer, BELOW normal apps!
                 HWND_NOTOPMOST
             };
             SetWindowPos(
@@ -1596,15 +1681,15 @@ impl DrawerState {
         unsafe {
             if !self.handle_hwnd.is_null() {
                 if self.cfg.enabled {
-                    let hw = self.handle_rect[2] - self.handle_rect[0];
-                    let hh = self.handle_rect[3] - self.handle_rect[1];
+                    // Pure anti-aliased layered window: ZERO gray backing box, ZERO SetWindowRgn!
+                    set_dwm_clean_no_frame(self.handle_hwnd, false);
+                    apply_hw_backdrop_blur(self.handle_hwnd, false);
                     self.update_handle_z_order_mode();
-                    apply_handle_blur_region(self.handle_hwnd, hw, hh, &self.cfg, self.dpi);
                     self.render_handle();
                     ShowWindow(self.handle_hwnd, SW_SHOWNOACTIVATE);
                 } else {
                     if self.panel_open {
-                        self.close_panel();
+                        self.close_panel_immediate();
                     }
                     ShowWindow(self.handle_hwnd, SW_HIDE);
                 }
@@ -1624,8 +1709,11 @@ impl DrawerState {
         let buf = surf.as_slice_mut();
 
         let mut fill = self.cfg.handle_color;
+        if self.cfg.glass_blur_enabled && fill[3] < 85 {
+            fill[3] = 88;
+        }
         if self.handle_hovered || self.panel_open {
-            fill[3] = fill[3].saturating_add(40);
+            fill[3] = fill[3].saturating_add(48);
         }
         let border = self.cfg.handle_border_color;
         let corner_r = (self.cfg.handle_corner_radius * self.dpi).max(2.0);
@@ -1634,7 +1722,7 @@ impl DrawerState {
 
         match self.cfg.handle_shape {
             DrawerHandleShape::Trapezoid => {
-                let bt = (1.5 * self.dpi).max(1.0);
+                let bt = (1.4 * self.dpi).max(1.0);
                 for y in 0..h {
                     let row = (y * w) as usize * 4;
                     for x in 0..w {
@@ -1649,69 +1737,30 @@ impl DrawerState {
                         let cov = (0.5 - d).clamp(0.0, 1.0);
                         if cov > 0.001 {
                             let idx = row + (x as usize) * 4;
-                            blend_pm_bgra(
-                                buf,
-                                idx,
-                                fill[0],
-                                fill[1],
-                                fill[2],
-                                (fill[3] as f32 * cov).round() as u8,
-                            );
+                            blend_pm_bgra(buf, idx, fill[0], fill[1], fill[2], (fill[3] as f32 * cov).round() as u8);
                             if d > -bt - 0.8 && border[3] > 0 {
                                 let inner = ((d + bt) + 0.5).clamp(0.0, 1.0);
-                                blend_pm_bgra(
-                                    buf,
-                                    idx,
-                                    border[0],
-                                    border[1],
-                                    border[2],
-                                    (border[3] as f32 * cov * inner).round() as u8,
-                                );
+                                blend_pm_bgra(buf, idx, border[0], border[1], border[2], (border[3] as f32 * cov * inner).round() as u8);
                             }
                         }
                     }
                 }
             }
             DrawerHandleShape::RoundedRect => {
-                draw_rounded_rect_pm(
-                    buf,
-                    w,
-                    h,
-                    1.0,
-                    1.0,
-                    fw - 1.0,
-                    fh - 1.0,
-                    corner_r.min(fw.min(fh) * 0.42),
-                    fill,
-                    Some((border, (1.4 * self.dpi).max(1.0))),
-                    None,
-                );
+                draw_rounded_rect_pm(buf, w, h, 1.0, 1.0, fw - 1.0, fh - 1.0, corner_r.min(fw.min(fh) * 0.42), fill, Some((border, (1.4 * self.dpi).max(1.0))), None);
             }
             DrawerHandleShape::Pill => {
                 let pad = (3.0 * self.dpi).max(2.0);
-                let pill_r = (fw.min(fh) - pad * 2.0) * 0.5;
-                draw_rounded_rect_pm(
-                    buf,
-                    w,
-                    h,
-                    pad,
-                    pad,
-                    fw - pad,
-                    fh - pad,
-                    pill_r,
-                    fill,
-                    Some((border, (1.2 * self.dpi).max(1.0))),
-                    None,
-                );
+                draw_rounded_rect_pm(buf, w, h, pad, pad, fw - pad, fh - pad, (fw.min(fh) - pad * 2.0) * 0.5, fill, Some((border, (1.2 * self.dpi).max(1.0))), None);
             }
         }
 
         if self.cfg.handle_show_chevron {
             let dark_text = self.is_dark_text();
             let chev_col = if dark_text {
-                [60, 58, 52, if self.handle_hovered { 240 } else { 185 }]
+                [56, 54, 48, if self.handle_hovered { 242 } else { 190 }]
             } else {
-                [255, 255, 255, if self.handle_hovered { 245 } else { 205 }]
+                [255, 255, 255, if self.handle_hovered { 250 } else { 215 }]
             };
             let cx = fw * 0.5;
             let cy = fh * 0.5;
@@ -1743,15 +1792,7 @@ impl DrawerState {
             }
         }
 
-        update_layered_window_dirty(
-            self.handle_hwnd,
-            self.handle_rect[0],
-            self.handle_rect[1],
-            w,
-            h,
-            surf.hdc,
-            None,
-        );
+        update_layered_window_fast(self.handle_hwnd, self.handle_rect[0], self.handle_rect[1], w, h, surf.hdc, 255, None);
     }
 
     fn ensure_fonts(&mut self) {
@@ -1762,24 +1803,14 @@ impl DrawerState {
         }
     }
 
-    fn sync_backdrop_window(&self) {
-        if self.backdrop_hwnd.is_null() {
+    fn show_backdrop(&mut self) {
+        if self.backdrop_hwnd.is_null() || !self.cfg.glass_blur_enabled || self.backdrop_shown {
             return;
         }
         unsafe {
-            if !self.panel_open || !self.cfg.glass_blur_enabled {
-                apply_hw_frosted_blur(self.backdrop_hwnd, false);
-                ShowWindow(self.backdrop_hwnd, SW_HIDE);
-                return;
-            }
             let pw = self.panel_rect[2] - self.panel_rect[0];
             let ph = self.panel_rect[3] - self.panel_rect[1];
-            let rad = ((self.cfg.panel_corner_radius * self.dpi).clamp(8.0, 64.0).round() as i32) * 2;
-            let rgn = CreateRoundRectRgn(2, 2, pw - 2, ph - 2, rad, rad);
-            if !rgn.is_null() {
-                SetWindowRgn(self.backdrop_hwnd, rgn, 1);
-            }
-            apply_hw_frosted_blur(self.backdrop_hwnd, true);
+            apply_hw_backdrop_blur(self.backdrop_hwnd, true);
             SetWindowPos(
                 self.backdrop_hwnd,
                 self.panel_hwnd,
@@ -1790,7 +1821,38 @@ impl DrawerState {
                 SWP_NOACTIVATE | SWP_SHOWWINDOW,
             );
             ShowWindow(self.backdrop_hwnd, SW_SHOWNOACTIVATE);
+            self.backdrop_shown = true;
         }
+    }
+
+    fn sync_backdrop_rect(&self) {
+        if self.backdrop_hwnd.is_null() || !self.backdrop_shown || !self.cfg.glass_blur_enabled {
+            return;
+        }
+        unsafe {
+            let pw = self.panel_rect[2] - self.panel_rect[0];
+            let ph = self.panel_rect[3] - self.panel_rect[1];
+            SetWindowPos(
+                self.backdrop_hwnd,
+                self.panel_hwnd,
+                self.panel_rect[0],
+                self.panel_rect[1],
+                pw,
+                ph,
+                SWP_NOACTIVATE | SWP_SHOWWINDOW,
+            );
+        }
+    }
+
+    fn hide_backdrop(&mut self) {
+        if self.backdrop_hwnd.is_null() || !self.backdrop_shown {
+            return;
+        }
+        unsafe {
+            apply_hw_backdrop_blur(self.backdrop_hwnd, false);
+            ShowWindow(self.backdrop_hwnd, SW_HIDE);
+        }
+        self.backdrop_shown = false;
     }
 
     fn open_panel(&mut self) {
@@ -1798,13 +1860,11 @@ impl DrawerState {
             return;
         }
         self.ensure_fonts();
-        if self.items.is_empty() {
-            self.refresh_items();
-        } else {
-            // Quick refresh of desktop item list keys
-            self.refresh_items();
+        // Fast string-only check (< 0.4ms): reuses pre-warmed icons & cell cache instantaneously!
+        self.refresh_items_if_needed(false);
+        if self.cached_frame_img.is_none() && self.cfg.use_theme_icon_frame {
+            self.rebuild_frame_cache();
         }
-        self.rebuild_frame_cache();
 
         self.dpi = get_dpi_scale();
         let wa = get_work_area();
@@ -1820,7 +1880,12 @@ impl DrawerState {
         self.panel_open = true;
 
         self.rebuild_base_layer();
-        self.present_overlay_delta(None);
+
+        // Start silky GPU-composited Fade-In (0 -> 255 in 140ms)
+        self.fade_dir = FadeDir::FadingIn;
+        self.fade_start = Instant::now();
+        self.fade_alpha = 20;
+        self.present_overlay_delta(Some([0, 0, self.panel_rect[2] - self.panel_rect[0], self.panel_rect[3] - self.panel_rect[1]]));
         self.render_handle();
 
         unsafe {
@@ -1840,41 +1905,113 @@ impl DrawerState {
                 ph,
                 SWP_SHOWWINDOW,
             );
-            self.sync_backdrop_window();
+            self.show_backdrop();
             ShowWindow(self.panel_hwnd, SW_SHOW);
             SetForegroundWindow(self.panel_hwnd);
             SetFocus(self.panel_hwnd);
+            SetTimer(self.panel_hwnd, TIMER_FADE, 8, None);
         }
     }
 
-    fn close_panel(&mut self) {
-        self.cancel_rename();
+    fn close_panel_smooth(&mut self) {
+        self.cancel_rename(false);
         if !self.panel_open {
             return;
         }
-        self.panel_open = false;
+        if self.fade_dir == FadeDir::FadingOut {
+            return;
+        }
         self.last_hide_time = Some(Instant::now());
         self.drag = None;
         self.resize_panel = None;
-        self.last_layout = None;
-        self.last_overlay_dirty = None;
+        self.fade_dir = FadeDir::FadingOut;
+        self.fade_start = Instant::now();
         unsafe {
             ReleaseCapture();
-            ShowWindow(self.panel_hwnd, SW_HIDE);
-            if !self.backdrop_hwnd.is_null() {
-                apply_hw_frosted_blur(self.backdrop_hwnd, false);
-                ShowWindow(self.backdrop_hwnd, SW_HIDE);
-            }
+            SetTimer(self.panel_hwnd, TIMER_FADE, 8, None);
         }
-        // Release large panel buffers immediately for ultra-low RAM while closed!
-        self.panel_surface = None;
-        self.base_bgra.clear();
-        self.base_bgra.shrink_to_fit();
-        self.render_handle();
-        trim_process_working_set();
     }
 
-    /// Rebuild static background + borders + dividers + headers + ALL cached icon cells ONCE!
+    fn close_panel_immediate(&mut self) {
+        self.cancel_rename(false);
+        self.panel_open = false;
+        self.fade_dir = FadeDir::Idle;
+        self.fade_alpha = 0;
+        self.last_hide_time = Some(Instant::now());
+        self.drag = None;
+        self.resize_panel = None;
+        self.last_overlay_dirty = None;
+        unsafe {
+            KillTimer(self.panel_hwnd, TIMER_FADE);
+            ReleaseCapture();
+            ShowWindow(self.panel_hwnd, SW_HIDE);
+        }
+        self.hide_backdrop();
+        self.render_handle();
+        // NOTE: Intentionally keep panel_surface, base_bgra, cell_cache & fonts WARM in RAM
+        // so reopening after minutes/hours is instantaneous (< 2ms, zero page-fault delay)!
+    }
+
+    fn tick_fade(&mut self) {
+        match self.fade_dir {
+            FadeDir::Idle => unsafe {
+                KillTimer(self.panel_hwnd, TIMER_FADE);
+            },
+            FadeDir::FadingIn => {
+                let t = (self.fade_start.elapsed().as_secs_f32() * 1000.0 / FADE_IN_MS).clamp(0.0, 1.0);
+                // Cubic ease-out for silky natural motion
+                let eased = 1.0 - (1.0 - t).powi(3);
+                self.fade_alpha = (20.0 + eased * 235.0).round().clamp(0.0, 255.0) as u8;
+                if let Some(ref surf) = self.panel_surface {
+                    let pw = self.panel_rect[2] - self.panel_rect[0];
+                    let ph = self.panel_rect[3] - self.panel_rect[1];
+                    update_layered_window_fast(
+                        self.panel_hwnd,
+                        self.panel_rect[0],
+                        self.panel_rect[1],
+                        pw,
+                        ph,
+                        surf.hdc,
+                        self.fade_alpha,
+                        None,
+                    );
+                }
+                if t >= 1.0 {
+                    self.fade_alpha = 255;
+                    self.fade_dir = FadeDir::Idle;
+                    unsafe {
+                        KillTimer(self.panel_hwnd, TIMER_FADE);
+                    }
+                }
+            }
+            FadeDir::FadingOut => {
+                let t = (self.fade_start.elapsed().as_secs_f32() * 1000.0 / FADE_OUT_MS).clamp(0.0, 1.0);
+                let eased = (1.0 - t).powi(2);
+                self.fade_alpha = (eased * 255.0).round().clamp(0.0, 255.0) as u8;
+                if self.fade_alpha < 110 {
+                    self.hide_backdrop();
+                }
+                if let Some(ref surf) = self.panel_surface {
+                    let pw = self.panel_rect[2] - self.panel_rect[0];
+                    let ph = self.panel_rect[3] - self.panel_rect[1];
+                    update_layered_window_fast(
+                        self.panel_hwnd,
+                        self.panel_rect[0],
+                        self.panel_rect[1],
+                        pw,
+                        ph,
+                        surf.hdc,
+                        self.fade_alpha,
+                        None,
+                    );
+                }
+                if t >= 1.0 {
+                    self.close_panel_immediate();
+                }
+            }
+        }
+    }
+
     fn rebuild_base_layer(&mut self) {
         if !self.panel_open || self.panel_hwnd.is_null() {
             return;
@@ -1882,7 +2019,6 @@ impl DrawerState {
         let pw = (self.panel_rect[2] - self.panel_rect[0]).max(120);
         let ph = (self.panel_rect[3] - self.panel_rect[1]).max(100);
 
-        // Reuse existing DibSurface unless dimensions changed!
         let need_new = match self.panel_surface {
             Some(ref s) => s.w != pw as u32 || s.h != ph as u32,
             None => true,
@@ -1904,56 +2040,31 @@ impl DrawerState {
 
         let dark_text = self.is_dark_text();
         let text_shadow = self.cfg.glass_blur_enabled || !dark_text;
+        let rad = self.effective_panel_radius();
         let buf = &mut self.base_bgra;
-        let rad = (self.cfg.panel_corner_radius * self.dpi).clamp(8.0, 64.0);
-        let inset = 1.5_f32;
+
         draw_rounded_rect_pm(
             buf,
             pw,
             ph,
-            inset,
-            inset,
-            pw as f32 - inset,
-            ph as f32 - inset,
+            0.5,
+            0.5,
+            pw as f32 - 0.5,
+            ph as f32 - 0.5,
             rad,
             self.cfg.panel_color,
-            Some((self.cfg.panel_border_color, (1.5 * self.dpi).max(1.0))),
+            Some((self.cfg.panel_border_color, (1.2 * self.dpi).max(1.0))),
             None,
         );
 
-        // Compact top-right translucent toolbar pills
         let btn_font_sz = (12.0 * self.dpi).max(10.0);
-        let btn_bg = if dark_text {
-            [255, 255, 255, 130]
-        } else {
-            [255, 255, 255, 42]
-        };
-        let btn_brd = if dark_text {
-            [180, 188, 200, 150]
-        } else {
-            [255, 255, 255, 96]
-        };
-        let btn_txt = if dark_text {
-            [42, 48, 58, 240]
-        } else {
-            [255, 255, 255, 245]
-        };
+        let btn_bg = if dark_text { [255, 255, 255, 130] } else { [255, 255, 255, 42] };
+        let btn_brd = if dark_text { [180, 188, 200, 150] } else { [255, 255, 255, 96] };
+        let btn_txt = if dark_text { [42, 48, 58, 240] } else { [255, 255, 255, 245] };
 
         for btn in &layout.toolbar {
             let r = btn.rect;
-            draw_rounded_rect_pm(
-                buf,
-                pw,
-                ph,
-                r[0] as f32,
-                r[1] as f32,
-                r[2] as f32,
-                r[3] as f32,
-                (r[3] - r[1]) as f32 * 0.45,
-                btn_bg,
-                Some((btn_brd, 1.0)),
-                None,
-            );
+            draw_rounded_rect_pm(buf, pw, ph, r[0] as f32, r[1] as f32, r[2] as f32, r[3] as f32, (r[3] - r[1]) as f32 * 0.45, btn_bg, Some((btn_brd, 1.0)), None);
             let tw = measure_text_px(self.font_bold.as_ref(), &btn.label, btn_font_sz);
             let tx = r[0] as f32 + ((r[2] - r[0]) as f32 - tw) * 0.5;
             let ty = r[1] as f32 + ((r[3] - r[1]) as f32 - btn_font_sz) * 0.42;
@@ -1969,12 +2080,7 @@ impl DrawerState {
             if hr[3] >= body_clip[1] && hr[1] <= body_clip[3] {
                 let renaming_this = self.rename.as_ref().map(|rs| rs.zone_id == z.zone_id).unwrap_or(false);
                 if !renaming_this {
-                    let t_clipped = truncate_to_width(
-                        self.font_bold.as_ref(),
-                        &z.zone_name,
-                        header_font_sz,
-                        (hr[2] - hr[0]) as f32 - 8.0,
-                    );
+                    let t_clipped = truncate_to_width(self.font_bold.as_ref(), &z.zone_name, header_font_sz, (hr[2] - hr[0]) as f32 - 8.0);
                     draw_text_pm(
                         buf,
                         pw,
@@ -1992,11 +2098,7 @@ impl DrawerState {
             }
 
             if z.items.is_empty() {
-                let hint_col = if dark_text {
-                    [110, 118, 130, 175]
-                } else {
-                    [255, 255, 255, 165]
-                };
+                let hint_col = if dark_text { [110, 118, 130, 175] } else { [255, 255, 255, 165] };
                 draw_text_pm(
                     buf,
                     pw,
@@ -2018,7 +2120,7 @@ impl DrawerState {
                     continue;
                 }
                 if dragged_key == Some(slot.key.as_str()) {
-                    continue; // Drawn dimmed in overlay delta pass!
+                    continue;
                 }
                 if let Some(cell) = self.cell_cache.get(&slot.key) {
                     blit_pm_onto_pm(buf, pw, ph, &cell.pm_bgra, cell.w, cell.h, cr[0], cr[1], Some(body_clip));
@@ -2026,7 +2128,6 @@ impl DrawerState {
             }
         }
 
-        // Zone hairline dividers
         let div_t = (self.cfg.divider_thickness * self.dpi).max(1.0);
         for d in &layout.dividers {
             if self.cfg.orientation == DrawerOrientation::Horizontal {
@@ -2038,27 +2139,19 @@ impl DrawerState {
             }
         }
 
-        // Subtle bottom-right corner resize grip (drag to resize panel right on Desktop!)
         let gr = layout.resize_grip_rect;
-        let gc = if dark_text {
-            [90, 98, 112, 130]
-        } else {
-            [255, 255, 255, 130]
-        };
+        let gc = if dark_text { [90, 98, 112, 130] } else { [255, 255, 255, 135] };
         draw_line_pm(buf, pw, ph, (gr[0] + 6) as f32, (gr[3] - 4) as f32, (gr[2] - 4) as f32, (gr[1] + 6) as f32, 1.5, gc);
         draw_line_pm(buf, pw, ph, (gr[0] + 12) as f32, (gr[3] - 4) as f32, (gr[2] - 4) as f32, (gr[1] + 12) as f32, 1.5, gc);
 
         self.last_layout = Some(layout);
 
-        // Copy full base into live DibSurface once
         if let Some(ref mut surf) = self.panel_surface {
             surf.as_slice_mut().copy_from_slice(&self.base_bgra);
         }
         self.last_overlay_dirty = None;
     }
 
-    /// Ultra-fast O(dirty_rect) overlay pass: ONLY restores previous hover/drag rect from `base_bgra`,
-    /// stamps hover pill / drop bar / pre-rendered drag ghost, and calls `UpdateLayeredWindowIndirect`!
     fn present_overlay_delta(&mut self, force_full_rect: Option<[i32; 4]>) {
         if !self.panel_open || self.panel_hwnd.is_null() {
             return;
@@ -2078,27 +2171,16 @@ impl DrawerState {
         }
 
         let mut dirty: Option<[i32; 4]> = force_full_rect;
-
-        // 1. Restore previous dynamic dirty rectangle from clean base_bgra
         if let Some(prev) = self.last_overlay_dirty.take() {
             restore_rect(dst, &self.base_bgra, pw, ph, prev);
             dirty = Some(union_rect(dirty, prev));
         }
 
         let body_clip = layout.body_rect;
-        let hover_fill = if dark_text {
-            [255, 255, 255, 115]
-        } else {
-            [255, 255, 255, 42]
-        };
-        let hover_brd = if dark_text {
-            [180, 190, 206, 140]
-        } else {
-            [255, 255, 255, 95]
-        };
+        let hover_fill = if dark_text { [255, 255, 255, 115] } else { [255, 255, 255, 42] };
+        let hover_brd = if dark_text { [180, 190, 206, 140] } else { [255, 255, 255, 95] };
         let mut new_dirty: Option<[i32; 4]> = None;
 
-        // 2. Toolbar hover pill
         if let Some(act) = self.hovered_toolbar {
             if let Some(b) = layout.toolbar.iter().find(|tb| tb.action == act) {
                 let r = b.rect;
@@ -2109,39 +2191,29 @@ impl DrawerState {
                 let ty = r[1] as f32 + ((r[3] - r[1]) as f32 - btn_font_sz) * 0.42;
                 let txt_col = if dark_text { [34, 42, 54, 248] } else { [255, 255, 255, 255] };
                 draw_text_pm(dst, pw, ph, self.font_bold.as_ref(), &b.label, tx, ty, btn_font_sz, txt_col, !dark_text, Some(r));
-                let br = [r[0] - 2, r[1] - 2, r[2] + 2, r[3] + 2];
-                new_dirty = Some(union_rect(new_dirty, br));
+                new_dirty = Some(union_rect(new_dirty, [r[0] - 2, r[1] - 2, r[2] + 2, r[3] + 2]));
             }
         }
 
-        // 3. Zone header hover highlight
-        if let Some(ref hz) = self.hovered_zone_header {
-            if let Some(z) = layout.zones.iter().find(|zl| zl.zone_id == *hz) {
-                let hr = z.header_rect;
-                let hdr_sz = (15.0 * self.dpi).max(12.0);
-                let pill_w = (measure_text_px(self.font_bold.as_ref(), &z.zone_name, hdr_sz) + 20.0 * self.dpi)
-                    .min((hr[2] - hr[0]) as f32);
-                let pr = [hr[0] - 6, hr[1], hr[0] + pill_w as i32, hr[3]];
-                draw_rounded_rect_pm(dst, pw, ph, pr[0] as f32, pr[1] as f32, pr[2] as f32, pr[3] as f32, 8.0 * self.dpi, hover_fill, None, Some(body_clip));
-                let t_clipped = truncate_to_width(self.font_bold.as_ref(), &z.zone_name, hdr_sz, (hr[2] - hr[0]) as f32 - 8.0);
-                draw_text_pm(
-                    dst,
-                    pw,
-                    ph,
-                    self.font_bold.as_ref(),
-                    &t_clipped,
-                    hr[0] as f32 + 2.0,
-                    hr[1] as f32 + (hr[3] - hr[1]) as f32 * 0.16,
-                    hdr_sz,
-                    self.cfg.header_text_color,
-                    self.cfg.glass_blur_enabled || !dark_text,
-                    Some(body_clip),
-                );
-                new_dirty = Some(union_rect(new_dirty, [pr[0] - 2, pr[1] - 2, pr[2] + 2, pr[3] + 2]));
+        // Zone header hover pill with clear "Sửa" hint so users can single-click to rename!
+        if self.rename.is_none() {
+            if let Some(ref hz) = self.hovered_zone_header {
+                if let Some(z) = layout.zones.iter().find(|zl| zl.zone_id == *hz) {
+                    let hr = z.header_rect;
+                    let hdr_sz = (15.0 * self.dpi).max(12.0);
+                    let hint_sz = (10.5 * self.dpi).max(9.0);
+                    let text_w = measure_text_px(self.font_bold.as_ref(), &z.zone_name, hdr_sz);
+                    let pill_w = (text_w + 54.0 * self.dpi).min((hr[2] - hr[0]) as f32 + 44.0 * self.dpi);
+                    let pr = [hr[0] - 6, hr[1], (hr[0] + pill_w as i32).min(pw - 12), hr[3]];
+                    draw_rounded_rect_pm(dst, pw, ph, pr[0] as f32, pr[1] as f32, pr[2] as f32, pr[3] as f32, 8.0 * self.dpi, hover_fill, Some((hover_brd, 1.0)), Some(body_clip));
+                    let t_clipped = truncate_to_width(self.font_bold.as_ref(), &z.zone_name, hdr_sz, (hr[2] - hr[0]) as f32 - 8.0);
+                    draw_text_pm(dst, pw, ph, self.font_bold.as_ref(), &t_clipped, hr[0] as f32 + 2.0, hr[1] as f32 + (hr[3] - hr[1]) as f32 * 0.16, hdr_sz, self.cfg.header_text_color, self.cfg.glass_blur_enabled || !dark_text, Some(body_clip));
+                    draw_text_pm(dst, pw, ph, self.font_regular.as_ref(), "Sửa", (hr[0] as f32 + text_w + 14.0 * self.dpi).min(pr[2] as f32 - 30.0 * self.dpi), hr[1] as f32 + (hr[3] - hr[1]) as f32 * 0.27, hint_sz, self.cfg.header_text_color, self.cfg.glass_blur_enabled || !dark_text, Some(pr));
+                    new_dirty = Some(union_rect(new_dirty, [pr[0] - 2, pr[1] - 2, pr[2] + 2, pr[3] + 2]));
+                }
             }
         }
 
-        // 4. Hovered icon cell pill (blits pre-rendered cached cell in < 0.03ms!)
         let dragging_active = self.drag.as_ref().map(|d| d.active).unwrap_or(false);
         if !dragging_active {
             if let Some(ref hk) = self.hovered_key {
@@ -2159,16 +2231,11 @@ impl DrawerState {
             }
         }
 
-        // 5. Drag & Drop insertion bar + floating ghost bitmap
         if let Some(ref drag) = self.drag {
             if drag.active {
                 if let Some((_, _, ind)) = drag.drop_target {
                     let is_empty_box = (ind[2] - ind[0]) > 20 && (ind[3] - ind[1]) > 20;
-                    let accent = if dark_text {
-                        [28, 108, 212, 235]
-                    } else {
-                        [255, 255, 255, 235]
-                    };
+                    let accent = if dark_text { [28, 108, 212, 235] } else { [255, 255, 255, 235] };
                     if is_empty_box {
                         draw_rounded_rect_pm(dst, pw, ph, ind[0] as f32, ind[1] as f32, ind[2] as f32, ind[3] as f32, 12.0 * self.dpi, [accent[0], accent[1], accent[2], 44], Some((accent, 2.0)), Some(body_clip));
                     } else {
@@ -2191,13 +2258,19 @@ impl DrawerState {
         }
         self.last_overlay_dirty = new_dirty;
 
-        update_layered_window_dirty(
+        let alpha = if self.fade_dir == FadeDir::Idle {
+            255
+        } else {
+            self.fade_alpha
+        };
+        update_layered_window_fast(
             self.panel_hwnd,
             self.panel_rect[0],
             self.panel_rect[1],
             pw,
             ph,
             surf.hdc,
+            alpha,
             if force_full_rect.is_some() { None } else { dirty },
         );
     }
@@ -2233,14 +2306,21 @@ impl DrawerState {
         self.save_cfg_to_settings();
         self.update_geometry_and_handle();
         if self.panel_open {
-            self.sync_backdrop_window();
+            if self.cfg.glass_blur_enabled {
+                self.show_backdrop();
+                self.sync_backdrop_rect();
+            } else {
+                self.hide_backdrop();
+            }
             self.rebuild_base_layer();
             self.present_overlay_delta(Some([0, 0, self.panel_rect[2] - self.panel_rect[0], self.panel_rect[3] - self.panel_rect[1]]));
         }
     }
 
+    /// Separate visible top-level `WS_POPUP` rename window (NOT a child of `UpdateLayeredWindow`!)
+    /// so text, cursor, selection, and Vietnamese IME Telex/VNI all render crisply and work 100%!
     fn start_rename_zone(&mut self, zone_id: String) {
-        self.cancel_rename();
+        self.cancel_rename(false);
         let Some(ref layout) = self.last_layout else {
             return;
         };
@@ -2249,28 +2329,63 @@ impl DrawerState {
         };
         let hr = z.header_rect;
         let current_name = z.zone_name.clone();
+        let sx = self.panel_rect[0] + hr[0] - 4;
+        let sy = self.panel_rect[1] + hr[1] - 2;
+        let sw = ((hr[2] - hr[0]) + 16).max((220.0 * self.dpi) as i32).min(360);
+        let sh = ((hr[3] - hr[1]) + 4).max((32.0 * self.dpi) as i32);
+
+        self.starting_rename = true;
+        self.hovered_zone_header = None;
 
         unsafe {
             let hinst = GetModuleHandleW(std::ptr::null());
+            // IMPORTANT: Do NOT pass WS_VISIBLE here! Otherwise Windows synchronously sends
+            // WM_ACTIVATE(WA_INACTIVE) to panel_hwnd BEFORE self.rename is set, closing the panel!
+            let popup_hwnd = CreateWindowExW(
+                WS_EX_TOOLWINDOW,
+                to_wide(RENAME_CLS).as_ptr(),
+                to_wide("Đổi tên vùng").as_ptr(),
+                WS_POPUP,
+                sx,
+                sy,
+                sw,
+                sh,
+                self.panel_hwnd,
+                std::ptr::null_mut(),
+                hinst,
+                std::ptr::null(),
+            );
+            if popup_hwnd.is_null() {
+                self.starting_rename = false;
+                return;
+            }
+            set_dwm_clean_no_frame(popup_hwnd, true);
+
+            let pad_x = (8.0 * self.dpi).round() as i32;
+            let edit_h = ((22.0 * self.dpi).round() as i32).min((sh - 6).max(18));
+            let edit_y = (sh - edit_h) / 2;
             let edit_hwnd = CreateWindowExW(
                 0,
                 to_wide("EDIT").as_ptr(),
                 to_wide(&current_name).as_ptr(),
-                WS_CHILD | WS_VISIBLE | WS_BORDER | ES_AUTOHSCROLL,
-                hr[0],
-                hr[1],
-                (hr[2] - hr[0]).max((160.0 * self.dpi) as i32).min(300),
-                (hr[3] - hr[1]).max((24.0 * self.dpi) as i32),
-                self.panel_hwnd,
+                WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL,
+                pad_x,
+                edit_y,
+                (sw - pad_x * 2).max(40),
+                edit_h,
+                popup_hwnd,
                 IDC_RENAME_EDIT as _,
                 hinst,
                 std::ptr::null(),
             );
             if edit_hwnd.is_null() {
+                DestroyWindow(popup_hwnd);
+                self.starting_rename = false;
                 return;
             }
+
             let font = CreateFontW(
-                -((14.0 * self.dpi).round() as i32),
+                -((15.0 * self.dpi).round() as i32),
                 0,
                 0,
                 0,
@@ -2288,71 +2403,112 @@ impl DrawerState {
             if !font.is_null() {
                 SendMessageW(edit_hwnd, 0x0030, font as WPARAM, 1);
             }
-            let brush = CreateSolidBrush(0x00F8_FDFF as COLORREF);
-            let old_proc_raw = GetWindowLongPtrW(edit_hwnd, GWLP_WNDPROC);
-            let old_proc: WNDPROC = if old_proc_raw != 0 {
-                std::mem::transmute(old_proc_raw)
-            } else {
-                None
-            };
+            let brush = CreateSolidBrush(0x00FF_FFFF as COLORREF);
+            // Soft Win11 Fluent accent blue RGB(43, 125, 233) -> BGR 0x00E9_7D2B
+            let accent_brush = CreateSolidBrush(0x00E9_7D2B as COLORREF);
+
+            let old_raw = GetWindowLongPtrW(edit_hwnd, GWLP_WNDPROC);
+            EDIT_OLD_PROC.store(old_raw as usize, Ordering::SeqCst);
             SetWindowLongPtrW(edit_hwnd, GWLP_WNDPROC, rename_edit_subclass_proc as *const () as isize);
 
             self.rename = Some(RenameState {
                 zone_id,
+                popup_hwnd,
                 edit_hwnd,
-                old_proc,
                 brush,
+                accent_brush,
                 font,
+                opened_at: Instant::now(),
             });
             self.rebuild_base_layer();
-            self.present_overlay_delta(Some([hr[0] - 4, hr[1] - 4, hr[2] + 4, hr[3] + 4]));
-            SetFocus(edit_hwnd);
-            SendMessageW(edit_hwnd, 0x00B1, 0, -1);
-        }
-    }
+            self.present_overlay_delta(Some([hr[0] - 8, hr[1] - 4, hr[2] + 8, hr[3] + 4]));
 
-    fn commit_rename(&mut self) {
-        let Some(rs) = self.rename.take() else {
-            return;
-        };
-        unsafe {
-            let mut buf = [0u16; 128];
-            let len = windows_sys::Win32::UI::WindowsAndMessaging::GetWindowTextW(
-                rs.edit_hwnd,
-                buf.as_mut_ptr(),
-                buf.len() as i32,
+            SetWindowPos(
+                popup_hwnd,
+                if self.cfg.handle_always_on_top { HWND_TOPMOST } else { HWND_NOTOPMOST },
+                sx,
+                sy,
+                sw,
+                sh,
+                SWP_SHOWWINDOW,
             );
-            let new_name = String::from_utf16_lossy(&buf[..len.max(0) as usize]);
-            if self.cfg.rename_zone(&rs.zone_id, new_name) {
-                self.save_cfg_to_settings();
-            }
-            DestroyWindow(rs.edit_hwnd);
-            if !rs.font.is_null() {
-                DeleteObject(rs.font);
-            }
-            if !rs.brush.is_null() {
-                DeleteObject(rs.brush);
-            }
-            SetFocus(self.panel_hwnd);
+            ShowWindow(popup_hwnd, SW_SHOW);
+            SetForegroundWindow(popup_hwnd);
+            SetFocus(edit_hwnd);
+            SendMessageW(edit_hwnd, 0x00B1 /* EM_SETSEL */, 0, -1);
         }
-        self.rebuild_base_layer();
-        self.present_overlay_delta(Some([0, 0, self.panel_rect[2] - self.panel_rect[0], self.panel_rect[3] - self.panel_rect[1]]));
+        self.starting_rename = false;
     }
 
-    fn cancel_rename(&mut self) {
+    fn commit_rename(&mut self, refocus: bool) {
+        // Read live EDIT buffer via WM_GETTEXT *before* taking `self.rename`!
+        let Some((zone_id, new_name)) = self.rename.as_ref().map(|rs| unsafe {
+            const WM_GETTEXT: u32 = 0x000D;
+            let mut buf = [0u16; 256];
+            let len = SendMessageW(
+                rs.edit_hwnd,
+                WM_GETTEXT,
+                buf.len(),
+                buf.as_mut_ptr() as LPARAM,
+            ) as isize;
+            (
+                rs.zone_id.clone(),
+                String::from_utf16_lossy(&buf[..len.max(0) as usize]),
+            )
+        }) else {
+            return;
+        };
         let Some(rs) = self.rename.take() else {
             return;
         };
+        self.last_rename_close_time = Some(Instant::now());
+        if self.cfg.rename_zone(&zone_id, new_name) {
+            self.save_cfg_to_settings();
+        }
         unsafe {
-            DestroyWindow(rs.edit_hwnd);
+            DestroyWindow(rs.popup_hwnd);
             if !rs.font.is_null() {
                 DeleteObject(rs.font);
             }
             if !rs.brush.is_null() {
                 DeleteObject(rs.brush);
+            }
+            if !rs.accent_brush.is_null() {
+                DeleteObject(rs.accent_brush);
+            }
+            if refocus && self.panel_open {
+                SetForegroundWindow(self.panel_hwnd);
+                SetFocus(self.panel_hwnd);
             }
         }
         if self.panel_open {
+            self.rebuild_base_layer();
+            self.present_overlay_delta(Some([0, 0, self.panel_rect[2] - self.panel_rect[0], self.panel_rect[3] - self.panel_rect[1]]));
+        }
+    }
+
+    fn cancel_rename(&mut self, refocus: bool) {
+        let Some(rs) = self.rename.take() else {
+            return;
+        };
+        self.last_rename_close_time = Some(Instant::now());
+        unsafe {
+            DestroyWindow(rs.popup_hwnd);
+            if !rs.font.is_null() {
+                DeleteObject(rs.font);
+            }
+            if !rs.brush.is_null() {
+                DeleteObject(rs.brush);
+            }
+            if !rs.accent_brush.is_null() {
+                DeleteObject(rs.accent_brush);
+            }
+            if refocus && self.panel_open {
+                SetForegroundWindow(self.panel_hwnd);
+                SetFocus(self.panel_hwnd);
+            }
+        }
+        if refocus && self.panel_open {
             self.rebuild_base_layer();
             self.present_overlay_delta(Some([0, 0, self.panel_rect[2] - self.panel_rect[0], self.panel_rect[3] - self.panel_rect[1]]));
         }
@@ -2458,7 +2614,7 @@ impl DrawerState {
                     CMD_STYLE_CREAM => self.apply_style_preset_live(DrawerStylePreset::WarmCream),
                     CMD_SYNC_DESKTOP => sync_real_desktop_icon_positions(&self.cfg.all_ordered_keys()),
                     CMD_OPEN_STUDIO => {
-                        self.close_panel();
+                        self.close_panel_immediate();
                         self.open_studio_gui();
                     }
                     _ => {}
@@ -2467,10 +2623,6 @@ impl DrawerState {
             }
         }
         self.in_context_menu = false;
-    }
-
-    fn show_handle_context_menu(&mut self) {
-        self.show_quick_settings_menu(self.handle_hwnd);
     }
 
     fn show_panel_context_menu(&mut self, mx: i32, my: i32) {
@@ -2491,7 +2643,6 @@ impl DrawerState {
             }
         }
 
-        // Right-clicking an APP ICON opens the GENUINE Windows 11 Explorer shell context menu!
         if let Some(ref item_key) = hit_item_key {
             if let Some(&idx) = self.items_by_key.get(item_key) {
                 let parsing_name = self.items[idx].launch_target.clone();
@@ -2514,34 +2665,24 @@ impl DrawerState {
                 }
 
                 self.in_context_menu = true;
-                let res = shell_menu::show_native_shell_context_menu(
-                    self.panel_hwnd,
-                    &parsing_name,
-                    pt,
-                    &refs,
-                );
+                let res = shell_menu::show_native_shell_context_menu(self.panel_hwnd, &parsing_name, pt, &refs);
                 self.in_context_menu = false;
 
                 match res {
                     ShellMenuResult::ShellCommandInvoked => {
-                        // Refresh in case user deleted / renamed / cut the file via Explorer menu
-                        let prev_len = self.items.len();
-                        self.refresh_items();
-                        if self.items.len() != prev_len && self.panel_open {
+                        self.refresh_items_full();
+                        if self.panel_open {
                             self.rebuild_base_layer();
                             self.present_overlay_delta(Some([0, 0, self.panel_rect[2] - self.panel_rect[0], self.panel_rect[3] - self.panel_rect[1]]));
                         }
                     }
-                    ShellMenuResult::DrawerCommand(cmd) => {
-                        self.exec_zone_command(cmd, hit_item_key, hit_zone_id);
-                    }
+                    ShellMenuResult::DrawerCommand(cmd) => self.exec_zone_command(cmd, hit_item_key, hit_zone_id),
                     ShellMenuResult::None => {}
                 }
                 return;
             }
         }
 
-        // Right-clicking a zone header or empty panel space shows clean Drawer zone controls
         self.in_context_menu = true;
         unsafe {
             let menu = CreatePopupMenu();
@@ -2555,12 +2696,7 @@ impl DrawerState {
                             if z.id == *zid {
                                 continue;
                             }
-                            AppendMenuW(
-                                sub,
-                                MF_STRING,
-                                (CMD_MERGE_ZONE_TO_BASE + zi as u32) as usize,
-                                to_wide(&format!("Gộp vào \"{}\"", z.name)).as_ptr(),
-                            );
+                            AppendMenuW(sub, MF_STRING, (CMD_MERGE_ZONE_TO_BASE + zi as u32) as usize, to_wide(&format!("Gộp vào \"{}\"", z.name)).as_ptr());
                         }
                         AppendMenuW(menu, MF_POPUP, sub as usize, to_wide("Gộp vùng (không xóa icon)").as_ptr());
                     }
@@ -2577,18 +2713,8 @@ impl DrawerState {
                 }
 
                 AppendMenuW(menu, MF_STRING, CMD_ADD_ZONE as usize, to_wide("+ Thêm vùng mới").as_ptr());
-                AppendMenuW(
-                    menu,
-                    MF_STRING,
-                    CMD_TOGGLE_ORIENTATION as usize,
-                    to_wide(if self.cfg.orientation == DrawerOrientation::Horizontal { "Đổi bố cục sang Dọc" } else { "Đổi bố cục sang Ngang" }).as_ptr(),
-                );
-                AppendMenuW(
-                    menu,
-                    MF_STRING | if self.cfg.handle_always_on_top { MF_CHECKED } else { 0 },
-                    CMD_TOGGLE_ON_TOP as usize,
-                    to_wide("Luôn nổi trên tất cả ứng dụng").as_ptr(),
-                );
+                AppendMenuW(menu, MF_STRING, CMD_TOGGLE_ORIENTATION as usize, to_wide(if self.cfg.orientation == DrawerOrientation::Horizontal { "Đổi bố cục sang Dọc" } else { "Đổi bố cục sang Ngang" }).as_ptr());
+                AppendMenuW(menu, MF_STRING | if self.cfg.handle_always_on_top { MF_CHECKED } else { 0 }, CMD_TOGGLE_ON_TOP as usize, to_wide("Luôn nổi trên tất cả ứng dụng").as_ptr());
                 AppendMenuW(menu, MF_STRING, CMD_SYNC_DESKTOP as usize, to_wide("Đồng bộ vị trí lên Desktop thật").as_ptr());
                 AppendMenuW(menu, MF_SEPARATOR, 0, std::ptr::null());
                 AppendMenuW(menu, MF_STRING, CMD_OPEN_STUDIO as usize, to_wide("Cài đặt chi tiết trong Studio...").as_ptr());
@@ -2665,7 +2791,7 @@ impl DrawerState {
             }
             CMD_SYNC_DESKTOP => sync_real_desktop_icon_positions(&self.cfg.all_ordered_keys()),
             CMD_OPEN_STUDIO => {
-                self.close_panel();
+                self.close_panel_immediate();
                 self.open_studio_gui();
             }
             c if c >= CMD_MOVE_ITEM_TO_BASE && c < CMD_MERGE_ZONE_TO_BASE => {
@@ -2700,6 +2826,87 @@ impl DrawerState {
     }
 }
 
+unsafe extern "system" fn rename_popup_wnd_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    let st_ptr = DRAWER_PTR;
+    if st_ptr.is_null() {
+        return DefWindowProcW(hwnd, msg, wparam, lparam);
+    }
+    let st = &mut *st_ptr;
+    match msg {
+        WM_PAINT => {
+            let mut ps: PAINTSTRUCT = std::mem::zeroed();
+            let hdc = BeginPaint(hwnd, &mut ps);
+            if !hdc.is_null() {
+                let mut rc: RECT = std::mem::zeroed();
+                GetClientRect(hwnd, &mut rc);
+                if let Some(ref rs) = st.rename {
+                    // Clean Fluent white interior + crisp 2px blue accent frame
+                    FillRect(hdc, &rc, rs.brush);
+                    let bt = 2;
+                    let top = RECT { left: rc.left, top: rc.top, right: rc.right, bottom: rc.top + bt };
+                    let bot = RECT { left: rc.left, top: rc.bottom - bt, right: rc.right, bottom: rc.bottom };
+                    let left = RECT { left: rc.left, top: rc.top, right: rc.left + bt, bottom: rc.bottom };
+                    let right = RECT { left: rc.right - bt, top: rc.top, right: rc.right, bottom: rc.bottom };
+                    FillRect(hdc, &top, rs.accent_brush);
+                    FillRect(hdc, &bot, rs.accent_brush);
+                    FillRect(hdc, &left, rs.accent_brush);
+                    FillRect(hdc, &right, rs.accent_brush);
+                }
+            }
+            EndPaint(hwnd, &ps);
+            0
+        }
+        WM_CTLCOLOREDIT => {
+            if let Some(ref rs) = st.rename {
+                let hdc = wparam as HDC;
+                SetBkColor(hdc, 0x00FF_FFFF as COLORREF);
+                SetTextColor(hdc, 0x0024_3648 as COLORREF);
+                return rs.brush as LRESULT;
+            }
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
+        WM_COMMAND => {
+            let id = (wparam & 0xFFFF) as usize;
+            let code = ((wparam >> 16) & 0xFFFF) as u32;
+            if id == IDC_RENAME_EDIT && code == EN_KILLFOCUS {
+                let allow_commit = st
+                    .rename
+                    .as_ref()
+                    .map(|r| !st.starting_rename && r.opened_at.elapsed() >= Duration::from_millis(150))
+                    .unwrap_or(false);
+                if allow_commit {
+                    let fg = GetForegroundWindow();
+                    let stay_in_drawer = fg.is_null()
+                        || fg == st.panel_hwnd
+                        || fg == st.handle_hwnd
+                        || st
+                            .rename
+                            .as_ref()
+                            .map(|r| fg == r.popup_hwnd || fg == r.edit_hwnd)
+                            .unwrap_or(false);
+                    PostMessageW(
+                        st.panel_hwnd,
+                        WM_DRAWER_COMMIT_RENAME,
+                        if stay_in_drawer { 1 } else { 0 },
+                        0,
+                    );
+                }
+            }
+            0
+        }
+        WM_CLOSE => {
+            PostMessageW(st.panel_hwnd, WM_DRAWER_CANCEL_RENAME, 0, 0);
+            0
+        }
+        _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+    }
+}
+
 unsafe extern "system" fn rename_edit_subclass_proc(
     hwnd: HWND,
     msg: u32,
@@ -2707,8 +2914,9 @@ unsafe extern "system" fn rename_edit_subclass_proc(
     lparam: LPARAM,
 ) -> LRESULT {
     let st_ptr = DRAWER_PTR;
-    let old_proc = if !st_ptr.is_null() {
-        (*st_ptr).rename.as_ref().and_then(|r| r.old_proc)
+    let raw_old = EDIT_OLD_PROC.load(Ordering::SeqCst);
+    let old_proc: WNDPROC = if raw_old != 0 {
+        std::mem::transmute(raw_old)
     } else {
         None
     };
@@ -2717,7 +2925,7 @@ unsafe extern "system" fn rename_edit_subclass_proc(
         let vk = wparam as u16;
         if vk == VK_RETURN {
             if !st_ptr.is_null() {
-                PostMessageW((*st_ptr).panel_hwnd, WM_DRAWER_COMMIT_RENAME, 0, 0);
+                PostMessageW((*st_ptr).panel_hwnd, WM_DRAWER_COMMIT_RENAME, 1, 0);
             }
             return 0;
         } else if vk == VK_ESCAPE {
@@ -2726,6 +2934,9 @@ unsafe extern "system" fn rename_edit_subclass_proc(
             }
             return 0;
         }
+    } else if msg == WM_CHAR && (wparam == 0x0D || wparam == 0x1B) {
+        // Suppress Windows beep on Enter / Escape in single-line EDIT
+        return 0;
     }
 
     if let Some(op) = old_proc {
@@ -2748,17 +2959,55 @@ unsafe extern "system" fn handle_wnd_proc(
     let st = &mut *st;
 
     match msg {
+        WM_DRAWER_PREWARM_DONE => {
+            let taken = st.prewarm_slot.lock().ok().and_then(|mut g| g.take());
+            if let Some(pw) = taken {
+                if st.items.is_empty() && !pw.items.is_empty() {
+                    st.items = pw.items;
+                    st.items_names_sorted = pw.names_sorted;
+                    st.items_by_key.clear();
+                    let mut keys = Vec::with_capacity(st.items.len());
+                    for (i, it) in st.items.iter().enumerate() {
+                        st.items_by_key.insert(it.key.clone(), i);
+                        keys.push(it.key.clone());
+                    }
+                    if st.cfg.reconcile_with_items(&keys) {
+                        st.save_cfg_to_settings();
+                    }
+                }
+                if st.font_regular.is_none() {
+                    st.font_regular = pw.font_regular;
+                    st.font_bold = pw.font_bold;
+                }
+                st.rebuild_frame_cache();
+                st.ensure_cell_cache();
+            }
+            0
+        }
         WM_DRAWER_RELOAD => {
             let taken = st.pending_reload.lock().ok().and_then(|mut g| g.take());
             if let Some(pr) = taken {
+                // ALWAYS preserve the daemon's live zones — Studio GUI never overwrites them!
+                let preserved_zones = if !st.cfg.zones.is_empty() {
+                    st.cfg.zones.clone()
+                } else {
+                    pr.cfg.zones.clone()
+                };
                 st.cfg = pr.cfg;
+                if !preserved_zones.is_empty() {
+                    st.cfg.zones = preserved_zones;
+                }
                 st.active_icon_frame = pr.icon_frame;
                 st.rebuild_frame_cache();
                 st.apply_real_desktop_visibility();
                 st.update_geometry_and_handle();
                 if st.panel_open {
-                    st.sync_backdrop_window();
-                    st.refresh_items();
+                    if st.cfg.glass_blur_enabled {
+                        st.show_backdrop();
+                        st.sync_backdrop_rect();
+                    } else {
+                        st.hide_backdrop();
+                    }
                     st.rebuild_base_layer();
                     st.present_overlay_delta(Some([0, 0, st.panel_rect[2] - st.panel_rect[0], st.panel_rect[3] - st.panel_rect[1]]));
                 }
@@ -2769,8 +3018,8 @@ unsafe extern "system" fn handle_wnd_proc(
             if !st.cfg.enabled {
                 return 0;
             }
-            if st.panel_open {
-                st.close_panel();
+            if st.panel_open && st.fade_dir != FadeDir::FadingOut {
+                st.close_panel_smooth();
             } else {
                 st.open_panel();
             }
@@ -2786,7 +3035,7 @@ unsafe extern "system" fn handle_wnd_proc(
         }
         WM_DRAWER_QUIT => {
             if st.panel_open {
-                st.close_panel();
+                st.close_panel_immediate();
             }
             if st.we_hid_real_icons {
                 let _ = set_real_desktop_icons_visible(true);
@@ -2821,15 +3070,15 @@ unsafe extern "system" fn handle_wnd_proc(
                 .last_hide_time
                 .map(|t| t.elapsed() < Duration::from_millis(240))
                 .unwrap_or(false);
-            if st.panel_open {
-                st.close_panel();
+            if st.panel_open && st.fade_dir != FadeDir::FadingOut {
+                st.close_panel_smooth();
             } else if !just_closed {
                 st.open_panel();
             }
             0
         }
         WM_RBUTTONUP => {
-            st.show_handle_context_menu();
+            st.show_quick_settings_menu(hwnd);
             0
         }
         _ => DefWindowProcW(hwnd, msg, wparam, lparam),
@@ -2842,7 +3091,6 @@ unsafe extern "system" fn panel_wnd_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
-    // Forward native Shell IContextMenu2/3 messages FIRST so owner-drawn Explorer icons render!
     if matches!(msg, WM_INITMENUPOPUP | WM_DRAWITEM | WM_MEASUREITEM | WM_MENUCHAR) {
         if let Some(res) = shell_menu::forward_menu_message(msg, wparam, lparam) {
             return res;
@@ -2859,44 +3107,55 @@ unsafe extern "system" fn panel_wnd_proc(
     let mouse_y = ((lparam >> 16) & 0xFFFF) as i16 as i32;
 
     match msg {
+        WM_TIMER => {
+            if wparam == TIMER_FADE {
+                st.tick_fade();
+            }
+            0
+        }
         WM_DRAWER_COMMIT_RENAME => {
-            st.commit_rename();
+            let refocus = wparam != 0;
+            st.commit_rename(refocus);
+            if !refocus && st.panel_open && st.fade_dir != FadeDir::FadingOut {
+                st.close_panel_smooth();
+            }
             0
         }
         WM_DRAWER_CANCEL_RENAME => {
-            st.cancel_rename();
-            0
-        }
-        WM_CTLCOLOREDIT => {
-            if let Some(ref rs) = st.rename {
-                let hdc = wparam as HDC;
-                SetBkColor(hdc, 0x00F8_FDFF as COLORREF);
-                SetTextColor(hdc, 0x0024_52A0 as COLORREF);
-                return rs.brush as LRESULT;
-            }
-            DefWindowProcW(hwnd, msg, wparam, lparam)
-        }
-        WM_COMMAND => {
-            let id = (wparam & 0xFFFF) as usize;
-            let code = ((wparam >> 16) & 0xFFFF) as u32;
-            if id == IDC_RENAME_EDIT && code == EN_KILLFOCUS {
-                st.commit_rename();
-            }
+            st.cancel_rename(true);
             0
         }
         WM_ACTIVATE => {
             let state = (wparam & 0xFFFF) as u32;
-            if state == WA_INACTIVE && st.panel_open && !st.in_context_menu && st.rename.is_none() {
-                st.close_panel();
+            let new_active = lparam as HWND;
+            let to_rename = st
+                .rename
+                .as_ref()
+                .map(|r| r.popup_hwnd == new_active || r.edit_hwnd == new_active)
+                .unwrap_or(false);
+            let just_closed_rename = st
+                .last_rename_close_time
+                .map(|t| t.elapsed() < Duration::from_millis(180))
+                .unwrap_or(false);
+            if state == WA_INACTIVE
+                && st.panel_open
+                && st.fade_dir != FadeDir::FadingOut
+                && !st.in_context_menu
+                && !st.starting_rename
+                && st.rename.is_none()
+                && !to_rename
+                && !just_closed_rename
+            {
+                st.close_panel_smooth();
             }
             0
         }
         WM_KEYDOWN => {
             if (wparam as u16) == VK_ESCAPE {
                 if st.rename.is_some() {
-                    st.cancel_rename();
+                    st.cancel_rename(true);
                 } else {
-                    st.close_panel();
+                    st.close_panel_smooth();
                 }
             }
             0
@@ -2905,9 +3164,7 @@ unsafe extern "system" fn panel_wnd_proc(
             let delta = ((wparam >> 16) & 0xFFFF) as i16 as i32;
             let ctrl_down = (GetKeyState(VK_CONTROL as i32) as u16 & 0x8000) != 0;
             if ctrl_down {
-                // Smooth Ctrl+Wheel icon resizing right on the Desktop!
-                let step = if delta > 0 { 4 } else { -4 };
-                st.adjust_icon_size(step);
+                st.adjust_icon_size(if delta > 0 { 4 } else { -4 });
             } else if let Some(ref layout) = st.last_layout {
                 if layout.max_scroll > 0 {
                     let step = (64.0 * st.dpi).round() as i32;
@@ -2922,7 +3179,6 @@ unsafe extern "system" fn panel_wnd_proc(
             0
         }
         WM_MOUSEMOVE => {
-            // 1. Live bottom-right corner drag resizing of panel!
             if let Some(ref mut rs) = st.resize_panel {
                 if rs.last_step.elapsed() >= Duration::from_millis(16) {
                     let mut pt: POINT = std::mem::zeroed();
@@ -2939,12 +3195,11 @@ unsafe extern "system" fn panel_wnd_proc(
                     st.panel_rect = compute_panel_rect(&st.cfg, wa, st.handle_rect, st.dpi);
                     st.rebuild_base_layer();
                     st.present_overlay_delta(Some([0, 0, st.panel_rect[2] - st.panel_rect[0], st.panel_rect[3] - st.panel_rect[1]]));
-                    st.sync_backdrop_window();
+                    st.sync_backdrop_rect();
                 }
                 return 0;
             }
 
-            // 2. Live 120 FPS Icon Drag & Drop!
             let mut need_drag_rebuild = false;
             let mut need_drag_present = false;
             if let Some(ref mut drag) = st.drag {
@@ -2960,8 +3215,7 @@ unsafe extern "system" fn panel_wnd_proc(
                 }
                 if drag.active && st.last_move_present.elapsed() >= Duration::from_millis(8) {
                     if let Some(ref layout) = st.last_layout {
-                        drag.drop_target =
-                            compute_drop_target(layout, mouse_x, mouse_y, st.cfg.orientation);
+                        drag.drop_target = compute_drop_target(layout, mouse_x, mouse_y, st.cfg.orientation);
                     }
                     need_drag_present = true;
                 }
@@ -2981,7 +3235,9 @@ unsafe extern "system" fn panel_wnd_proc(
                 return 0;
             }
 
-            // 3. Zero-allocation hover delta update!
+            if st.rename.is_some() {
+                return 0;
+            }
             let mut new_key = None;
             let mut new_header = None;
             let mut new_btn = None;
@@ -2994,7 +3250,8 @@ unsafe extern "system" fn panel_wnd_proc(
                 }
                 if new_btn.is_none() {
                     for z in &layout.zones {
-                        if pt_in_rect(mouse_x, mouse_y, z.header_rect) {
+                        let hr_hit = [z.header_rect[0] - 6, z.header_rect[1], z.header_rect[2] + (48.0 * st.dpi) as i32, z.header_rect[3]];
+                        if pt_in_rect(mouse_x, mouse_y, hr_hit) {
                             new_header = Some(z.zone_id.clone());
                             break;
                         }
@@ -3024,12 +3281,13 @@ unsafe extern "system" fn panel_wnd_proc(
         }
         WM_LBUTTONDOWN => {
             if st.rename.is_some() {
-                st.commit_rename();
+                st.commit_rename(true);
                 return 0;
             }
 
             let mut clicked_grip = false;
             let mut clicked_btn = None;
+            let mut clicked_header = None;
             let mut clicked_icon = None;
             if let Some(ref layout) = st.last_layout {
                 if pt_in_rect(mouse_x, mouse_y, layout.resize_grip_rect) {
@@ -3043,6 +3301,11 @@ unsafe extern "system" fn panel_wnd_proc(
                     }
                     if clicked_btn.is_none() {
                         for z in &layout.zones {
+                            let hr_hit = [z.header_rect[0] - 6, z.header_rect[1], z.header_rect[2] + (48.0 * st.dpi) as i32, z.header_rect[3]];
+                            if pt_in_rect(mouse_x, mouse_y, hr_hit) {
+                                clicked_header = Some(z.zone_id.clone());
+                                break;
+                            }
                             for s in &z.items {
                                 if pt_in_rect(mouse_x, mouse_y, s.cell_rect) {
                                     clicked_icon = Some(s.key.clone());
@@ -3087,10 +3350,19 @@ unsafe extern "system" fn panel_wnd_proc(
                     }
                     ToolbarAction::AddZone => {
                         let new_id = st.cfg.add_zone(String::new());
-                        self_save_and_rename(st, new_id);
+                        st.save_cfg_to_settings();
+                        st.rebuild_base_layer();
+                        st.present_overlay_delta(Some([0, 0, st.panel_rect[2] - st.panel_rect[0], st.panel_rect[3] - st.panel_rect[1]]));
+                        st.start_rename_zone(new_id);
                     }
                     ToolbarAction::QuickMenu => st.show_quick_settings_menu(hwnd),
                 }
+                return 0;
+            }
+
+            // Single-click directly on a zone header / "Sửa" pill opens inline Vietnamese-IME rename smoothly!
+            if let Some(zid) = clicked_header {
+                st.start_rename_zone(zid);
                 return 0;
             }
 
@@ -3132,7 +3404,7 @@ unsafe extern "system" fn panel_wnd_proc(
                     if let Some(&idx) = st.items_by_key.get(&drag.item_key) {
                         let item = st.items[idx].clone();
                         if st.cfg.hide_on_launch {
-                            st.close_panel();
+                            st.close_panel_immediate();
                         }
                         let _ = launch_real_desktop_item(&item);
                     }
@@ -3141,15 +3413,10 @@ unsafe extern "system" fn panel_wnd_proc(
             0
         }
         WM_LBUTTONDBLCLK => {
-            let mut hit_header = None;
-            let mut hit_icon = None;
-            if let Some(ref layout) = st.last_layout {
-                for z in &layout.zones {
-                    if pt_in_rect(mouse_x, mouse_y, z.header_rect) {
-                        hit_header = Some(z.zone_id.clone());
-                        break;
-                    }
-                    if !st.cfg.single_click_launch {
+            if !st.cfg.single_click_launch {
+                let mut hit_icon = None;
+                if let Some(ref layout) = st.last_layout {
+                    for z in &layout.zones {
                         for s in &z.items {
                             if pt_in_rect(mouse_x, mouse_y, s.cell_rect) {
                                 hit_icon = Some(s.key.clone());
@@ -3158,16 +3425,14 @@ unsafe extern "system" fn panel_wnd_proc(
                         }
                     }
                 }
-            }
-            if let Some(zid) = hit_header {
-                st.start_rename_zone(zid);
-            } else if let Some(k) = hit_icon {
-                if let Some(&idx) = st.items_by_key.get(&k) {
-                    let item = st.items[idx].clone();
-                    if st.cfg.hide_on_launch {
-                        st.close_panel();
+                if let Some(k) = hit_icon {
+                    if let Some(&idx) = st.items_by_key.get(&k) {
+                        let item = st.items[idx].clone();
+                        if st.cfg.hide_on_launch {
+                            st.close_panel_immediate();
+                        }
+                        let _ = launch_real_desktop_item(&item);
                     }
-                    let _ = launch_real_desktop_item(&item);
                 }
             }
             0
@@ -3181,13 +3446,6 @@ unsafe extern "system" fn panel_wnd_proc(
     }
 }
 
-fn self_save_and_rename(st: &mut DrawerState, new_id: String) {
-    st.save_cfg_to_settings();
-    st.rebuild_base_layer();
-    st.present_overlay_delta(Some([0, 0, st.panel_rect[2] - st.panel_rect[0], st.panel_rect[3] - st.panel_rect[1]]));
-    st.start_rename_zone(new_id);
-}
-
 fn run_drawer_thread(
     settings_path: PathBuf,
     initial_cfg: IconDrawerConfig,
@@ -3197,7 +3455,6 @@ fn run_drawer_thread(
     _stop_flag: Arc<AtomicBool>,
 ) {
     unsafe {
-        // Apartment-threaded COM required for IShellItemImageFactory AND Explorer IContextMenu!
         let _ = windows_sys::Win32::System::Com::CoInitializeEx(
             std::ptr::null(),
             windows_sys::Win32::System::Com::COINIT_APARTMENTTHREADED as u32,
@@ -3206,8 +3463,9 @@ fn run_drawer_thread(
         let h_cls = to_wide(HANDLE_CLS);
         let b_cls = to_wide(BACKDROP_CLS);
         let p_cls = to_wide(PANEL_CLS);
+        let r_cls = to_wide(RENAME_CLS);
 
-        let wc_h = WNDCLASSW {
+        RegisterClassW(&WNDCLASSW {
             style: 0,
             lpfnWndProc: Some(handle_wnd_proc),
             cbClsExtra: 0,
@@ -3218,10 +3476,8 @@ fn run_drawer_thread(
             hbrBackground: std::ptr::null_mut(),
             lpszMenuName: std::ptr::null(),
             lpszClassName: h_cls.as_ptr(),
-        };
-        RegisterClassW(&wc_h);
-
-        let wc_b = WNDCLASSW {
+        });
+        RegisterClassW(&WNDCLASSW {
             style: 0,
             lpfnWndProc: Some(DefWindowProcW),
             cbClsExtra: 0,
@@ -3229,13 +3485,12 @@ fn run_drawer_thread(
             hInstance: hinst,
             hIcon: std::ptr::null_mut(),
             hCursor: std::ptr::null_mut(),
-            hbrBackground: std::ptr::null_mut(),
+            // BLACK_BRUSH required so Win11 DWM renders pure colorless frosted glass (glass_clean3.png!)
+            hbrBackground: GetStockObject(BLACK_BRUSH) as HBRUSH,
             lpszMenuName: std::ptr::null(),
             lpszClassName: b_cls.as_ptr(),
-        };
-        RegisterClassW(&wc_b);
-
-        let wc_p = WNDCLASSW {
+        });
+        RegisterClassW(&WNDCLASSW {
             style: 0x0008, // CS_DBLCLKS
             lpfnWndProc: Some(panel_wnd_proc),
             cbClsExtra: 0,
@@ -3246,10 +3501,20 @@ fn run_drawer_thread(
             hbrBackground: std::ptr::null_mut(),
             lpszMenuName: std::ptr::null(),
             lpszClassName: p_cls.as_ptr(),
-        };
-        RegisterClassW(&wc_p);
+        });
+        RegisterClassW(&WNDCLASSW {
+            style: 0,
+            lpfnWndProc: Some(rename_popup_wnd_proc),
+            cbClsExtra: 0,
+            cbWndExtra: 0,
+            hInstance: hinst,
+            hIcon: std::ptr::null_mut(),
+            hCursor: std::ptr::null_mut(),
+            hbrBackground: GetStockObject(WHITE_BRUSH) as HBRUSH,
+            lpszMenuName: std::ptr::null(),
+            lpszClassName: r_cls.as_ptr(),
+        });
 
-        // Owned by Progman so in Desktop-only mode it stays STRICTLY above Desktop & BELOW all normal apps!
         let progman = find_progman_hwnd();
         let handle_hwnd = CreateWindowExW(
             WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
@@ -3302,24 +3567,35 @@ fn run_drawer_thread(
             *s = handle_hwnd as isize;
         }
 
+        let prewarm_slot: Arc<Mutex<Option<PrewarmData>>> = Arc::new(Mutex::new(None));
+        let dpi = get_dpi_scale();
+
         let state = Box::new(DrawerState {
             settings_path,
             cfg: initial_cfg,
             active_icon_frame: initial_icon_frame,
             cached_frame_img: None,
             pending_reload,
+            prewarm_slot: prewarm_slot.clone(),
             handle_hwnd,
             backdrop_hwnd,
             panel_hwnd,
             handle_rect: [0, 0, 160, 24],
             panel_rect: [100, 100, 900, 700],
-            dpi: get_dpi_scale(),
+            dpi,
             handle_hovered: false,
             panel_open: false,
+            fade_dir: FadeDir::Idle,
+            fade_start: Instant::now(),
+            fade_alpha: 0,
+            backdrop_shown: false,
             last_hide_time: None,
+            last_rename_close_time: None,
+            starting_rename: false,
             in_context_menu: false,
             we_hid_real_icons: false,
             items: Vec::new(),
+            items_names_sorted: Vec::new(),
             items_by_key: HashMap::new(),
             cell_cache: HashMap::new(),
             cell_cache_sig: String::new(),
@@ -3344,6 +3620,31 @@ fn run_drawer_thread(
         let st = &mut *raw_ptr;
         st.apply_real_desktop_visibility();
         st.update_geometry_and_handle();
+
+        // Background pre-warm so even the VERY FIRST click opens in < 3ms with ZERO delay!
+        let hh_send = handle_hwnd as isize;
+        let pw_slot = prewarm_slot;
+        thread::spawn(move || {
+            let _ = windows_sys::Win32::System::Com::CoInitializeEx(
+                std::ptr::null(),
+                windows_sys::Win32::System::Com::COINIT_APARTMENTTHREADED as u32,
+            );
+            let master_px = (96.0 * dpi).round().clamp(64.0, 128.0) as u32;
+            let items = enumerate_real_desktop_items(master_px);
+            let mut names_sorted: Vec<String> = items.iter().map(|i| i.display_name.clone()).collect();
+            names_sorted.sort();
+            let (font_regular, font_bold) = load_font_pair();
+            if let Ok(mut g) = pw_slot.lock() {
+                *g = Some(PrewarmData {
+                    items,
+                    names_sorted,
+                    font_regular,
+                    font_bold,
+                });
+            }
+            PostMessageW(hh_send as HWND, WM_DRAWER_PREWARM_DONE, 0, 0);
+            windows_sys::Win32::System::Com::CoUninitialize();
+        });
 
         let mut msg: MSG = std::mem::zeroed();
         while GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) > 0 {

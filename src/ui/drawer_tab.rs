@@ -1,5 +1,3 @@
-use std::collections::HashMap;
-
 use egui::{Color32, Pos2, Rect, RichText, Rounding, Sense, Stroke, Ui, Vec2};
 
 use crate::theme::{
@@ -29,18 +27,12 @@ impl Default for DrawerTabAction {
 }
 
 pub struct DrawerUiState {
-    pub new_zone_name: String,
-    pub merge_targets: HashMap<String, String>,
-    pub reconciled_once: bool,
+    pub _reserved: bool,
 }
 
 impl Default for DrawerUiState {
     fn default() -> Self {
-        Self {
-            new_zone_name: String::new(),
-            merge_targets: HashMap::new(),
-            reconciled_once: false,
-        }
+        Self { _reserved: false }
     }
 }
 
@@ -207,7 +199,11 @@ fn draw_drawer_live_preview(
         .clamp(work_rect.top() + ph * 0.5 + 4.0, work_rect.bottom() - ph * 0.5 - 4.0);
 
     let panel_rect = Rect::from_center_size(panel_center, Vec2::new(pw, ph));
-    let panel_rad = (cfg.panel_corner_radius * scale * 1.1).clamp(6.0, 22.0);
+    let panel_rad = if cfg.glass_blur_enabled {
+        (8.0 * scale * 1.1).clamp(4.0, 10.0)
+    } else {
+        (cfg.panel_corner_radius * scale * 1.1).clamp(6.0, 22.0)
+    };
     // Subtle translucent frosted tint visual simulation inside egui
     let mut sim_fill = cfg.panel_color;
     if cfg.glass_blur_enabled && sim_fill[3] < 80 {
@@ -352,7 +348,7 @@ fn draw_drawer_live_preview(
 pub fn show_drawer_tab(
     ui: &mut Ui,
     cfg: &mut IconDrawerConfig,
-    ui_state: &mut DrawerUiState,
+    _ui_state: &mut DrawerUiState,
     theme: &ThemeProfile,
     cache: &mut MediaPreviewCache,
     ffmpeg_custom: Option<&str>,
@@ -361,21 +357,12 @@ pub fn show_drawer_tab(
     let dark = ui.visuals().dark_mode;
     let primary = accent_blue(dark);
 
-    if !ui_state.reconciled_once {
-        ui_state.reconciled_once = true;
-        let items = crate::win32::desktop_snapshot::enumerate_real_desktop_items(48);
-        let keys: Vec<String> = items.iter().map(|i| i.key.clone()).collect();
-        if !keys.is_empty() {
-            cfg.reconcile_with_items(&keys);
-        }
-    }
-
     // Header with unmistakable ON/OFF toggle switch
     ui.horizontal(|ui| {
         ui.vertical(|ui| {
             ui.label(RichText::new("Ngăn kéo Icon").size(22.0).strong());
             ui.label(
-                RichText::new("Ẩn icon thật vào nút rìa kính mờ không màu — mượt 120 FPS, chỉ hiện ở Desktop, chuột phải giống hệt Windows.")
+                RichText::new("Ẩn icon thật vào nút rìa kính mờ không màu — mượt, có hiệu ứng rõ/mờ dần, chỉ hiện ở Desktop.")
                     .color(subtle_text(dark)),
             );
         });
@@ -686,143 +673,31 @@ pub fn show_drawer_tab(
                 ui.checkbox(&mut cfg.show_labels, "Hiện tên ứng dụng dưới icon");
                 ui.checkbox(&mut cfg.single_click_launch, "Mở app bằng 1 lần click (bỏ chọn = nháy đúp)");
                 ui.checkbox(&mut cfg.hide_on_launch, "Tự ẩn Ngăn kéo sau khi bấm mở app");
-                ui.checkbox(&mut cfg.show_zone_toolbar, "Hiện thanh nút nhanh (−/+, Ngang↔Dọc, +Vùng, ⚙)");
+                ui.checkbox(&mut cfg.show_zone_toolbar, "Hiện thanh nút nhanh (−/+, Ngang↔Dọc, +Vùng, •••)");
                 ui.checkbox(&mut cfg.sync_real_desktop_positions, "Tự đồng bộ thứ tự icon lên Desktop thật");
             });
     });
 
     ui.add_space(14.0);
 
-    // Card 3: Zone management
+    // Clean note: Zone editing lives entirely outside on the real Desktop Drawer!
     card_frame(ui).show(ui, |ui| {
-        ui.horizontal(|ui| {
-            ui.label(
-                RichText::new(format!("3. Vùng phân loại ({})", cfg.zones.len()))
-                    .size(15.5)
-                    .strong(),
-            );
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui.small_button("Đồng bộ vị trí lên Desktop thật").clicked() {
-                    act.sync_real_positions_now = true;
-                }
-            });
-        });
+        ui.label(RichText::new("3. Quản lý vùng phân loại & Thao tác trực tiếp ngoài Desktop").size(14.5).strong());
+        ui.add_space(4.0);
         ui.label(
-            RichText::new("Mẹo: Ngoài màn hình, giữ Ctrl + cuộn chuột để đổi cỡ icon, kéo góc dưới phải để co giãn vùng, nháy đúp tên vùng để sửa, và chuột phải app để mở menu Windows 11 gốc.")
-                .size(12.0)
-                .color(subtle_text(dark)),
+            RichText::new(
+                "Để tránh xung đột và giúp thao tác nhanh hơn, toàn bộ việc thêm vùng, đổi tên vùng (gõ tiếng Việt), gộp vùng (không xóa icon) và kéo thả sắp xếp app đều thực hiện trực tiếp ngay trên Ngăn kéo ngoài màn hình Desktop:\n\
+                 • Bấm nút \"Sửa\" cạnh tên vùng (hoặc nháy đúp tên vùng) để đổi tên\n\
+                 • Bấm \"+ Vùng\" hoặc chuột phải vùng để thêm / gộp / đổi thứ tự vùng\n\
+                 • Giữ Ctrl + cuộn chuột (hoặc bấm − / +) để đổi kích thước icon\n\
+                 • Kéo góc dưới phải để co giãn vùng mờ • Chuột phải app để mở menu Windows 11 gốc",
+            )
+            .size(12.5)
+            .color(subtle_text(dark)),
         );
         ui.add_space(8.0);
-
-        ui.horizontal(|ui| {
-            ui.add(
-                egui::TextEdit::singleline(&mut ui_state.new_zone_name)
-                    .hint_text("Tên vùng mới (VD: Học tập, Game, Công cụ)")
-                    .desired_width(260.0),
-            );
-            if ui.button("+ Thêm vùng mới").clicked() {
-                cfg.add_zone(ui_state.new_zone_name.clone());
-                ui_state.new_zone_name.clear();
-            }
-        });
-        ui.add_space(8.0);
-
-        let zone_snapshot: Vec<(String, String, usize)> = cfg
-            .zones
-            .iter()
-            .map(|z| (z.id.clone(), z.name.clone(), z.item_keys.len()))
-            .collect();
-
-        let mut pending_move: Option<(String, i32)> = None;
-        let mut pending_merge: Option<(String, String)> = None;
-
-        for (zi, (zid, zname, count)) in zone_snapshot.iter().enumerate() {
-            ui.push_id(zid, |ui| {
-                egui::Frame::none()
-                    .fill(if dark {
-                        Color32::from_rgb(42, 48, 60)
-                    } else {
-                        Color32::from_rgb(248, 250, 253)
-                    })
-                    .stroke(Stroke::new(
-                        1.0_f32,
-                        if dark {
-                            Color32::from_rgb(58, 66, 80)
-                        } else {
-                            Color32::from_rgb(222, 228, 238)
-                        },
-                    ))
-                    .rounding(Rounding::same(8.0))
-                    .inner_margin(10.0)
-                    .show(ui, |ui| {
-                        ui.horizontal_wrapped(|ui| {
-                            if let Some(z_mut) = cfg.zones.iter_mut().find(|z| z.id == *zid) {
-                                ui.add(egui::TextEdit::singleline(&mut z_mut.name).desired_width(180.0));
-                            }
-                            ui.label(
-                                RichText::new(format!("{} icon", count))
-                                    .size(12.0)
-                                    .color(subtle_text(dark)),
-                            );
-                            if ui.add_enabled(zi > 0, egui::Button::new("↑")).clicked() {
-                                pending_move = Some((zid.clone(), -1));
-                            }
-                            if ui.add_enabled(zi + 1 < zone_snapshot.len(), egui::Button::new("↓")).clicked() {
-                                pending_move = Some((zid.clone(), 1));
-                            }
-
-                            if zone_snapshot.len() > 1 {
-                                let default_dst = zone_snapshot
-                                    .iter()
-                                    .find(|(oid, _, _)| oid != zid)
-                                    .map(|(oid, _, _)| oid.clone())
-                                    .unwrap_or_default();
-                                let selected_dst = ui_state
-                                    .merge_targets
-                                    .entry(zid.clone())
-                                    .or_insert(default_dst);
-                                if selected_dst == zid || !zone_snapshot.iter().any(|(oid, _, _)| oid == selected_dst) {
-                                    *selected_dst = zone_snapshot
-                                        .iter()
-                                        .find(|(oid, _, _)| oid != zid)
-                                        .map(|(oid, _, _)| oid.clone())
-                                        .unwrap_or_default();
-                                }
-                                let dst_label = zone_snapshot
-                                    .iter()
-                                    .find(|(oid, _, _)| oid == selected_dst)
-                                    .map(|(_, oname, _)| oname.as_str())
-                                    .unwrap_or("Chọn vùng");
-
-                                ui.label(RichText::new("→ Gộp vào:").size(12.0).color(subtle_text(dark)));
-                                egui::ComboBox::from_id_salt("merge_dst")
-                                    .selected_text(dst_label)
-                                    .width(120.0)
-                                    .show_ui(ui, |ui| {
-                                        for (oid, oname, _) in &zone_snapshot {
-                                            if oid == zid {
-                                                continue;
-                                            }
-                                            ui.selectable_value(selected_dst, oid.clone(), oname);
-                                        }
-                                    });
-                                if ui.button("Gộp").clicked() {
-                                    pending_merge = Some((zid.clone(), selected_dst.clone()));
-                                }
-                            } else {
-                                ui.label(RichText::new(format!("({})", zname)).size(11.0).color(subtle_text(dark)));
-                            }
-                        });
-                    });
-                ui.add_space(5.0);
-            });
-        }
-
-        if let Some((zid, delta)) = pending_move {
-            cfg.move_zone(&zid, delta);
-        }
-        if let Some((src, dst)) = pending_merge {
-            cfg.merge_zone_into(&src, &dst);
+        if ui.button("Đồng bộ thứ tự icon hiện tại lên Desktop thật").clicked() {
+            act.sync_real_positions_now = true;
         }
     });
 

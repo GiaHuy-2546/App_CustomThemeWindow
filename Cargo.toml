@@ -1,6 +1,6 @@
 [package]
 name = "win11-theme-studio"
-version = "1.7.0"
+version = "1.8.0"
 edition = "2021"
 description = "Windows 11 Desktop Wallpaper, Icon Frame, and Shortcut Arrow Customizer written in Rust"
 authors = ["Win11 Theme Studio"]
