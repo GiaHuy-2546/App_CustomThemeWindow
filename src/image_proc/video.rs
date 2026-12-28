@@ -207,21 +207,36 @@ impl VideoFrameStream {
         video_path: &Path,
         target_w: u32,
         target_h: u32,
+        max_height: Option<u32>,
         fps: u32,
         fit: FitMode,
         scale: f32,
         adjust: &ColorAdjust,
         speed: f32,
     ) -> Result<Self, String> {
-        match MfVideoReader::open(video_path) {
+        match MfVideoReader::open(video_path, max_height) {
             Ok(mf) => Ok(VideoFrameStream(VideoBackend::MediaFoundation(mf))),
             Err(mf_err) => {
                 if let Some(ff) = ffmpeg_custom {
+                    let (fw, fh) = if let Some(mh) = max_height {
+                        if target_h > mh {
+                            let nh = (mh & !1).max(240);
+                            let nw = (((target_w as f64 * nh as f64 / target_h as f64).round()
+                                as u32)
+                                & !1)
+                                .max(320);
+                            (nw, nh)
+                        } else {
+                            (target_w, target_h)
+                        }
+                    } else {
+                        (target_w, target_h)
+                    };
                     if let Ok(fs) = FfmpegStream::spawn(
                         ff,
                         video_path,
-                        target_w,
-                        target_h,
+                        fw,
+                        fh,
                         fps,
                         fit,
                         scale,

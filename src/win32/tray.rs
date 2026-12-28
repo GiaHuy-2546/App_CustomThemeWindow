@@ -15,10 +15,18 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     PostQuitMessage, RegisterClassW, SetForegroundWindow, TrackPopupMenu, TranslateMessage,
     IDI_APPLICATION, IMAGE_ICON, LR_DEFAULTSIZE, LR_LOADFROMFILE, MF_SEPARATOR, MF_STRING, MSG,
     TPM_BOTTOMALIGN, TPM_LEFTALIGN, WM_APP, WM_COMMAND, WM_DESTROY, WM_LBUTTONDBLCLK,
-    WM_RBUTTONUP, WNDCLASSW,
+    WM_RBUTTONUP, WM_USER, WNDCLASSW,
 };
 
 use crate::win32::to_wide;
+
+pub const TRAY_WINDOW_CLASS: &str = "Win11ThemeStudioDaemonTray";
+pub const TRAY_WINDOW_TITLE: &str = "Win11 Theme Studio Daemon";
+
+// IPC messages sent by Studio GUI to the running background --daemon process
+pub const WM_DAEMON_STOP: u32 = WM_USER + 99;
+pub const WM_DAEMON_TOGGLE_PAUSE: u32 = WM_USER + 100;
+pub const WM_DAEMON_RESTORE_AND_STOP: u32 = WM_USER + 101;
 
 const WM_TRAY_ICON: u32 = WM_APP + 42;
 const CMD_OPEN_STUDIO: usize = 1001;
@@ -43,6 +51,25 @@ unsafe extern "system" fn tray_wnd_proc(
     lparam: LPARAM,
 ) -> LRESULT {
     match msg {
+        WM_DAEMON_STOP => {
+            if let Some(ref tx) = *std::ptr::addr_of!(TRAY_TX) {
+                let _ = tx.send(TrayCommand::Exit);
+            }
+            0
+        }
+        WM_DAEMON_TOGGLE_PAUSE => {
+            if let Some(ref tx) = *std::ptr::addr_of!(TRAY_TX) {
+                let _ = tx.send(TrayCommand::TogglePause);
+            }
+            0
+        }
+        WM_DAEMON_RESTORE_AND_STOP => {
+            if let Some(ref tx) = *std::ptr::addr_of!(TRAY_TX) {
+                let _ = tx.send(TrayCommand::RestoreDefault);
+                let _ = tx.send(TrayCommand::Exit);
+            }
+            0
+        }
         WM_TRAY_ICON => {
             let ev = (lparam & 0xFFFF) as u32;
             if ev == WM_LBUTTONDBLCLK {
@@ -53,10 +80,10 @@ unsafe extern "system" fn tray_wnd_proc(
                 let menu = CreatePopupMenu();
                 if !menu.is_null() {
                     AppendMenuW(menu, MF_STRING, CMD_OPEN_STUDIO, to_wide("Mở Win11 Theme Studio").as_ptr());
-                    AppendMenuW(menu, MF_STRING, CMD_TOGGLE_PAUSE, to_wide("Tạm dừng / Tiếp tục hiệu ứng").as_ptr());
+                    AppendMenuW(menu, MF_STRING, CMD_TOGGLE_PAUSE, to_wide("Tạm dừng / Tiếp tục nền động").as_ptr());
                     AppendMenuW(menu, MF_STRING, CMD_RESTORE_DEFAULT, to_wide("Khôi phục mặc định Windows 11").as_ptr());
                     AppendMenuW(menu, MF_SEPARATOR, 0, std::ptr::null());
-                    AppendMenuW(menu, MF_STRING, CMD_EXIT, to_wide("Thoát ứng dụng").as_ptr());
+                    AppendMenuW(menu, MF_STRING, CMD_EXIT, to_wide("Tắt nền động & Thoát").as_ptr());
 
                     let mut pt: POINT = std::mem::zeroed();
                     GetCursorPos(&mut pt);
@@ -120,7 +147,7 @@ impl SystemTray {
             TRAY_TX = Some(tx);
 
             let hinst = GetModuleHandleW(std::ptr::null());
-            let cls = to_wide("Win11ThemeStudioTrayWnd");
+            let cls = to_wide(TRAY_WINDOW_CLASS);
             let wc = WNDCLASSW {
                 style: 0,
                 lpfnWndProc: Some(tray_wnd_proc),
@@ -138,7 +165,7 @@ impl SystemTray {
             let hwnd = CreateWindowExW(
                 0,
                 cls.as_ptr(),
-                to_wide("Win11 Theme Studio Tray").as_ptr(),
+                to_wide(TRAY_WINDOW_TITLE).as_ptr(),
                 0,
                 0,
                 0,
@@ -177,7 +204,7 @@ impl SystemTray {
             nid.uCallbackMessage = WM_TRAY_ICON;
             nid.hIcon = hicon;
 
-            let tip = to_wide("Win11 Theme Studio - Chuột phải để tùy chọn");
+            let tip = to_wide("Win11 Theme Studio (Đang chạy nền nhẹ)");
             let copy_len = tip.len().min(nid.szTip.len());
             nid.szTip[..copy_len].copy_from_slice(&tip[..copy_len]);
 

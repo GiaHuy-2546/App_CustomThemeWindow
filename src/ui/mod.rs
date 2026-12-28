@@ -4,20 +4,20 @@ pub mod theme_tab;
 pub mod wallpaper_tab;
 
 use std::path::Path;
-use std::sync::mpsc::Receiver;
-use std::sync::Arc;
 
 use egui::{Color32, FontData, FontDefinitions, FontFamily, RichText, Rounding, Stroke, Vec2};
 
 use crate::image_proc::video::find_ffmpeg;
 use crate::theme::manager::ThemeManager;
-use crate::theme::ThemeProfile;
+use crate::theme::{ShortcutArrowMode, ThemeProfile};
 use crate::ui::preview::MediaPreviewCache;
 use crate::ui::theme_tab::ThemeTabAction;
 use crate::win32::installer::{self, APP_VERSION};
 use crate::win32::shortcut_arrow;
-use crate::win32::tray::TrayCommand;
-use crate::win32::{is_start_with_windows, set_start_with_windows, ThemeRuntime};
+use crate::win32::{
+    is_daemon_running, is_start_with_windows, restore_original_windows_wallpaper,
+    set_start_with_windows, spawn_background_daemon, stop_background_daemon, toggle_daemon_pause,
+};
 
 /// Shared airy card container matching Windows 11 Fluent surface hierarchy (Light / Soft Dark).
 pub fn card_frame(ui: &egui::Ui) -> egui::Frame {
@@ -69,8 +69,6 @@ pub struct StudioApp {
     manager: ThemeManager,
     draft: ThemeProfile,
     saved_snapshot: ThemeProfile,
-    runtime: Arc<ThemeRuntime>,
-    tray_rx: Option<Receiver<TrayCommand>>,
     preview_cache: MediaPreviewCache,
 
     new_theme_name: String,
@@ -78,7 +76,6 @@ pub struct StudioApp {
     status_msg: String,
     status_is_error: bool,
 
-    // Built-in single-exe one-click installer options
     show_first_run_setup: bool,
     install_desktop_shortcut: bool,
     install_autostart: bool,
@@ -87,12 +84,7 @@ pub struct StudioApp {
 }
 
 impl StudioApp {
-    pub fn new(
-        cc: &eframe::CreationContext<'_>,
-        manager: ThemeManager,
-        runtime: Arc<ThemeRuntime>,
-        tray_rx: Option<Receiver<TrayCommand>>,
-    ) -> Self {
+    pub fn new(cc: &eframe::CreationContext<'_>, manager: ThemeManager) -> Self {
         load_vietnamese_fonts(&cc.egui_ctx);
         apply_fluent_visuals(&cc.egui_ctx, manager.settings.ui_dark_mode);
 
@@ -102,11 +94,14 @@ impl StudioApp {
             .unwrap_or_default();
 
         let ff_status = match find_ffmpeg(manager.settings.ffmpeg_path.as_deref()) {
-            Some(p) => format!("Windows Media Foundation (tích hợp sẵn) + FFmpeg dự phòng: {}", p.display()),
-            None => "Windows Media Foundation (tích hợp sẵn cho MP4/MOV/WMV — không cần FFmpeg)".to_string(),
+            Some(p) => format!(
+                "Windows Media Foundation (tích hợp sẵn) + FFmpeg dự phòng: {}",
+                p.display()
+            ),
+            None => "Windows Media Foundation (tích hợp sẵn cho MP4/MOV/WMV — không cần FFmpeg)"
+                .to_string(),
         };
 
-        // Offer friendly one-click installation when user runs standalone EXE for the first time
         let show_first_run_setup = !installer::is_installed()
             && !installer::is_running_from_install_dir()
             && !manager.settings.dismissed_install_prompt;
@@ -116,12 +111,12 @@ impl StudioApp {
             saved_snapshot: initial_theme.clone(),
             draft: initial_theme,
             manager,
-            runtime,
-            tray_rx,
             preview_cache: MediaPreviewCache::new(),
             new_theme_name: String::new(),
             new_theme_desc: String::new(),
-            status_msg: "Sẵn sàng. Hãy chọn giao diện hoặc tùy chỉnh theo ý thích.".to_string(),
+            status_msg:
+                "Sẵn sàng. Sau khi bấm Áp dụng, bạn có thể đóng cửa sổ này để tiết kiệm RAM — nền sẽ chạy nhẹ ở khay hệ thống."
+                    .to_string(),
             status_is_error: false,
             show_first_run_setup,
             install_desktop_shortcut: true,
@@ -146,62 +141,73 @@ impl StudioApp {
         }
     }
 
-    fn apply_theme_now(&mut self, theme: ThemeProfile, apply_arrow: bool) {
+    /// Apply theme via the ultra-light separate `--daemon` process (so closing Studio frees all GUI RAM!).
+    /// Automatically applies Shortcut Arrow if it changed or when `force_apply_arrow` is true!
+    fn apply_theme_now(&mut self, theme: ThemeProfile, force_apply_arrow: bool) {
         let _ = self.manager.save_theme(&theme);
         let _ = self.manager.set_active_theme_id(Some(theme.id.clone()));
         self.draft = theme.clone();
         self.saved_snapshot = theme.clone();
 
-        match self.runtime.apply_theme(&theme, &self.manager.settings, apply_arrow) {
-            Ok(msg) => self.set_status(msg, false),
+        let mut notes: Vec<String> = Vec::new();
+
+        // Detect if shortcut arrow differs from current system state or last applied config
+        let arrow_changed = force_apply_arrow
+            || match &self.manager.settings.last_applied_shortcut_arrow {
+                Some(prev) => prev != &theme.shortcut_arrow,
+                None => {
+                    (theme.shortcut_arrow.mode != ShortcutArrowMode::SystemDefault)
+                        || shortcut_arrow::has_custom_shortcut_arrow()
+                }
+            };
+
+        if arrow_changed {
+            stop_background_daemon();
+            match shortcut_arrow::apply_shortcut_arrow(
+                &theme.shortcut_arrow,
+                &self.manager.icons_dir,
+            ) {
+                Ok(msg) => {
+                    self.manager.settings.last_applied_shortcut_arrow =
+                        Some(theme.shortcut_arrow.clone());
+                    let _ = self.manager.save_settings();
+                    notes.push(msg);
+                }
+                Err(e) => {
+                    self.set_status(format!("Lỗi mũi tên Shortcut: {}", e), true);
+                }
+            }
+        }
+
+        match spawn_background_daemon() {
+            Ok(()) => {
+                notes.push(
+                    "Đang chạy nền nhẹ (--daemon). Có thể đóng cửa sổ Studio này để giải phóng RAM!"
+                        .to_string(),
+                );
+                self.set_status(
+                    format!("Đã áp dụng \"{}\" — {}", theme.name, notes.join(" | ")),
+                    false,
+                );
+            }
             Err(e) => self.set_status(e, true),
         }
     }
 
-    fn poll_tray_commands(&mut self, ctx: &egui::Context) {
-        let mut cmds = Vec::new();
-        if let Some(ref rx) = self.tray_rx {
-            while let Ok(c) = rx.try_recv() {
-                cmds.push(c);
-            }
+    fn restore_defaults_now(&mut self, include_shortcut_arrow: bool) {
+        stop_background_daemon();
+        restore_original_windows_wallpaper(&self.manager.cache_dir);
+        if include_shortcut_arrow {
+            let _ = shortcut_arrow::restore_default_shortcut_arrow();
+            self.manager.settings.last_applied_shortcut_arrow = None;
         }
-        for cmd in cmds {
-            match cmd {
-                TrayCommand::OpenStudio => {
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
-                }
-                TrayCommand::TogglePause => {
-                    let paused = self.runtime.toggle_pause();
-                    self.set_status(
-                        if paused {
-                            "Đã tạm dừng hiệu ứng động."
-                        } else {
-                            "Đã tiếp tục hiệu ứng động."
-                        },
-                        false,
-                    );
-                }
-                TrayCommand::RestoreDefault => {
-                    let _ = self.runtime.restore_defaults(false);
-                    let _ = self.manager.set_active_theme_id(None);
-                    self.set_status("Đã khôi phục giao diện mặc định Windows 11.", false);
-                }
-                TrayCommand::Exit => {
-                    self.runtime.shutdown();
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-                }
-            }
-        }
+        let _ = self.manager.set_active_theme_id(None);
+        self.set_status("Đã khôi phục giao diện mặc định Windows 11.", false);
     }
 }
 
 impl eframe::App for StudioApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        self.poll_tray_commands(ctx);
-        ctx.request_repaint_after(std::time::Duration::from_millis(250));
-
         let dark = self.manager.settings.ui_dark_mode;
         let has_unsaved = self.draft != self.saved_snapshot;
         let primary = accent_blue(dark);
@@ -325,9 +331,7 @@ impl eframe::App for StudioApp {
                             )
                             .clicked()
                         {
-                            let _ = self.runtime.restore_defaults(false);
-                            let _ = self.manager.set_active_theme_id(None);
-                            self.set_status("Đã khôi phục nền & icon mặc định Windows 11.", false);
+                            self.restore_defaults_now(false);
                         }
 
                         ui.add_space(6.0);
@@ -407,21 +411,12 @@ impl eframe::App for StudioApp {
                     };
                     ui.label(RichText::new(&self.status_msg).color(col).size(12.5));
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        let pause_lbl = if self.runtime.is_paused() {
-                            "Tiếp tục hiệu ứng"
-                        } else {
-                            "Tạm dừng hiệu ứng"
-                        };
-                        if ui.small_button(pause_lbl).clicked() {
-                            let p = self.runtime.toggle_pause();
-                            self.set_status(
-                                if p {
-                                    "Đã tạm dừng hiệu ứng động."
-                                } else {
-                                    "Đã tiếp tục hiệu ứng động."
-                                },
-                                false,
-                            );
+                        if is_daemon_running() {
+                            if ui.small_button("Tạm dừng / Tiếp tục nền động").clicked() {
+                                if toggle_daemon_pause() {
+                                    self.set_status("Đã gửi lệnh Tạm dừng / Tiếp tục tới tiến trình nền.", false);
+                                }
+                            }
                         }
                     });
                 });
@@ -572,10 +567,10 @@ impl eframe::App for StudioApp {
                                     self.apply_theme_now(theme_copy, true);
                                 }
                                 if icon_act.restart_explorer {
+                                    stop_background_daemon();
                                     match shortcut_arrow::restart_explorer() {
                                         Ok(()) => {
-                                            let theme_copy = self.draft.clone();
-                                            let _ = self.runtime.apply_theme(&theme_copy, &self.manager.settings, false);
+                                            let _ = spawn_background_daemon();
                                             self.set_status(
                                                 "Đã làm mới bộ nhớ đệm Icon và Windows Explorer.",
                                                 false,
@@ -768,7 +763,7 @@ impl StudioApp {
                 )
                 .clicked()
             {
-                let _ = self.runtime.restore_defaults(true);
+                self.restore_defaults_now(true);
                 match installer::uninstall_app(self.uninstall_remove_data) {
                     Ok(msg) => self.set_status(msg, false),
                     Err(e) => self.set_status(e, true),
@@ -886,12 +881,7 @@ impl StudioApp {
                     .button("Khôi phục toàn bộ (Nền Desktop + Khung Icon + Mũi tên Shortcut)")
                     .clicked()
                 {
-                    let _ = self.runtime.restore_defaults(true);
-                    let _ = self.manager.set_active_theme_id(None);
-                    self.set_status(
-                        "Đã khôi phục toàn bộ giao diện Windows 11 về mặc định.",
-                        false,
-                    );
+                    self.restore_defaults_now(true);
                 }
             });
         });

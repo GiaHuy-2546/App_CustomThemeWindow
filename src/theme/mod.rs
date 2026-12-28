@@ -110,6 +110,29 @@ impl WallpaperSource {
     ];
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum VideoQualityPreset {
+    Eco720p,
+    Balanced1080p,
+    NativeOriginal,
+}
+
+impl VideoQualityPreset {
+    pub fn label(&self) -> &'static str {
+        match self {
+            VideoQualityPreset::Eco720p => "Tiết kiệm CPU/RAM (720p • 24 FPS — Khuyên dùng)",
+            VideoQualityPreset::Balanced1080p => "Cân bằng (1080p • 24 FPS)",
+            VideoQualityPreset::NativeOriginal => "Gốc tối đa (Độ phân giải gốc • FPS tùy chỉnh)",
+        }
+    }
+
+    pub const ALL: [VideoQualityPreset; 3] = [
+        VideoQualityPreset::Eco720p,
+        VideoQualityPreset::Balanced1080p,
+        VideoQualityPreset::NativeOriginal,
+    ];
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct WallpaperConfig {
@@ -125,6 +148,7 @@ pub struct WallpaperConfig {
     pub offset_x: f32,
     pub offset_y: f32,
     pub adjust: ColorAdjust,
+    pub video_quality: VideoQualityPreset,
     pub video_fps: u32,
     pub playback_speed: f32,
     pub paused: bool,
@@ -145,7 +169,8 @@ impl Default for WallpaperConfig {
             offset_x: 0.0,
             offset_y: 0.0,
             adjust: ColorAdjust::default(),
-            video_fps: 30,
+            video_quality: VideoQualityPreset::Eco720p,
+            video_fps: 24,
             playback_speed: 1.0,
             paused: false,
         }
@@ -445,6 +470,7 @@ pub struct AppSettings {
     pub pause_video_on_maximized: bool,
     pub ui_dark_mode: bool,
     pub dismissed_install_prompt: bool,
+    pub last_applied_shortcut_arrow: Option<ShortcutArrowConfig>,
 }
 
 impl Default for AppSettings {
@@ -457,6 +483,7 @@ impl Default for AppSettings {
             pause_video_on_maximized: true,
             ui_dark_mode: false,
             dismissed_install_prompt: false,
+            last_applied_shortcut_arrow: None,
         }
     }
 }

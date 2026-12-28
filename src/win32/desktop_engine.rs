@@ -37,11 +37,13 @@ use crate::image_proc::{
     apply_color_adjust_bgra_fast, fit_image_to_canvas, load_static_image, render_icon_frame,
     render_static_wallpaper, BgraColorLut, GifAnimation,
 };
-use crate::theme::{FitMode, IconFrameConfig, IconFrameSource, WallpaperConfig, WallpaperSource};
+use crate::theme::{
+    FitMode, IconFrameConfig, IconFrameSource, VideoQualityPreset, WallpaperConfig, WallpaperSource,
+};
 use crate::win32::{
     backup_original_wallpaper_if_needed, get_current_windows_wallpaper_path,
     get_primary_screen_size, get_virtual_screen_rect, is_desktop_occluded,
-    set_native_windows_wallpaper, to_wide,
+    set_native_windows_wallpaper, to_wide, trim_process_working_set,
 };
 
 const LVM_GETITEMCOUNT: u32 = 0x1004;
@@ -683,7 +685,13 @@ fn run_live_desktop_loop(
             None
         };
 
-    // Open GPU-accelerated Media Foundation (or FFmpeg fallback) Video Stream
+    // Open GPU-accelerated Media Foundation (or FFmpeg fallback) Video Stream with Eco/Balanced quality cap
+    let (max_vid_h, effective_fps) = match wp_cfg.video_quality {
+        VideoQualityPreset::Eco720p => (Some(720), wp_cfg.video_fps.min(24).max(10)),
+        VideoQualityPreset::Balanced1080p => (Some(1080), wp_cfg.video_fps.min(24).max(10)),
+        VideoQualityPreset::NativeOriginal => (None, wp_cfg.video_fps.clamp(10, 60)),
+    };
+
     let mut video_stream = if animated_wp && wp_cfg.source == WallpaperSource::Video {
         if let Some(mp) = wp_cfg.media_path.as_deref() {
             match VideoFrameStream::open_auto(
@@ -691,7 +699,8 @@ fn run_live_desktop_loop(
                 Path::new(mp),
                 width,
                 height,
-                wp_cfg.video_fps.clamp(10, 60),
+                max_vid_h,
+                effective_fps,
                 wp_cfg.fit_mode,
                 wp_cfg.scale,
                 &wp_cfg.adjust,
@@ -891,13 +900,14 @@ fn run_live_desktop_loop(
         let mut video_first_ts: Option<i64> = None;
 
         let is_animated_if = if_gif_rendered.is_some();
-        let max_fps = wp_cfg.video_fps.clamp(10, 60);
+        let max_fps = effective_fps.clamp(10, 60);
         let min_frame_interval = Duration::from_millis((1000 / max_fps.max(1)) as u64);
         let idle_interval = if is_animated_if {
             Duration::from_millis(45)
         } else {
-            Duration::from_millis(250)
+            Duration::from_millis(350)
         };
+        let mut trimmed_ram = false;
 
         let mut msg: MSG = std::mem::zeroed();
         let mut force_redraw = true;
@@ -1154,6 +1164,10 @@ fn run_live_desktop_loop(
                     0,
                     SRCCOPY,
                 );
+                if !trimmed_ram {
+                    trimmed_ram = true;
+                    trim_process_working_set();
+                }
             }
 
             if is_paused_now {

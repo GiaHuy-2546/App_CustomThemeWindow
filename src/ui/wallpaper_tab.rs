@@ -1,6 +1,6 @@
 use egui::{RichText, Ui};
 
-use crate::theme::{FitMode, ThemeProfile, WallpaperSource};
+use crate::theme::{FitMode, ThemeProfile, VideoQualityPreset, WallpaperSource};
 use crate::ui::preview::{
     color_edit_rgba, draw_desktop_preview, ui_color_adjust, MediaPreviewCache,
 };
@@ -123,6 +123,17 @@ pub fn show_wallpaper_tab(
 
                     if matches!(wp.source, WallpaperSource::Gif | WallpaperSource::Video) {
                         ui.add_space(6.0);
+                        if wp.source == WallpaperSource::Video {
+                            egui::ComboBox::from_label("Mức tiết kiệm CPU/RAM")
+                                .selected_text(wp.video_quality.label())
+                                .width(320.0)
+                                .show_ui(ui, |ui| {
+                                    for q in VideoQualityPreset::ALL {
+                                        ui.selectable_value(&mut wp.video_quality, q, q.label());
+                                    }
+                                });
+                            ui.add_space(4.0);
+                        }
                         ui.horizontal(|ui| {
                             ui.checkbox(&mut wp.paused, "Tạm dừng phát động");
                             ui.add(

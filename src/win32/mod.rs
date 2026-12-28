@@ -14,16 +14,19 @@ use windows_sys::Win32::Foundation::{CloseHandle, HWND, RECT};
 use windows_sys::Win32::Graphics::Gdi::{
     GetMonitorInfoW, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTOPRIMARY,
 };
-use windows_sys::Win32::System::Threading::{GetExitCodeProcess, WaitForSingleObject};
+use windows_sys::Win32::System::Memory::SetProcessWorkingSetSizeEx;
+use windows_sys::Win32::System::Threading::{
+    GetCurrentProcess, GetExitCodeProcess, WaitForSingleObject,
+};
 use windows_sys::Win32::UI::HiDpi::{
     SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
 };
 use windows_sys::Win32::UI::Shell::{ShellExecuteExW, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    GetClassNameW, GetForegroundWindow, GetSystemMetrics, GetWindowRect, IsWindowVisible, IsZoomed,
-    SystemParametersInfoW, SM_CXSCREEN, SM_CXVIRTUALSCREEN, SM_CYSCREEN, SM_CYVIRTUALSCREEN,
-    SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SPIF_SENDCHANGE, SPIF_UPDATEINIFILE,
-    SPI_SETDESKWALLPAPER, SW_HIDE, SW_SHOWNORMAL,
+    FindWindowW, GetClassNameW, GetForegroundWindow, GetSystemMetrics, GetWindowRect,
+    IsWindowVisible, IsZoomed, PostMessageW, SystemParametersInfoW, SM_CXSCREEN,
+    SM_CXVIRTUALSCREEN, SM_CYSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
+    SPIF_SENDCHANGE, SPIF_UPDATEINIFILE, SPI_SETDESKWALLPAPER, SW_HIDE, SW_SHOWNORMAL,
 };
 
 use crate::theme::{AppSettings, ThemeProfile};
@@ -32,6 +35,66 @@ pub fn enable_per_monitor_dpi_awareness() {
     unsafe {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     }
+}
+
+/// Ask Windows to trim unused startup pages from the daemon's RAM working set.
+pub fn trim_process_working_set() {
+    unsafe {
+        let _ = SetProcessWorkingSetSizeEx(GetCurrentProcess(), usize::MAX, usize::MAX, 0);
+    }
+}
+
+/// Find the running background `--daemon` tray window, if any.
+pub fn find_daemon_hwnd() -> HWND {
+    unsafe {
+        FindWindowW(
+            to_wide(tray::TRAY_WINDOW_CLASS).as_ptr(),
+            to_wide(tray::TRAY_WINDOW_TITLE).as_ptr(),
+        )
+    }
+}
+
+pub fn is_daemon_running() -> bool {
+    !find_daemon_hwnd().is_null()
+}
+
+/// Gracefully stop any running background `--daemon` process and wait briefly until it exits.
+pub fn stop_background_daemon() {
+    let hwnd = find_daemon_hwnd();
+    if hwnd.is_null() {
+        return;
+    }
+    unsafe {
+        PostMessageW(hwnd, tray::WM_DAEMON_STOP, 0, 0);
+    }
+    for _ in 0..25 {
+        std::thread::sleep(std::time::Duration::from_millis(80));
+        if find_daemon_hwnd().is_null() {
+            break;
+        }
+    }
+}
+
+pub fn toggle_daemon_pause() -> bool {
+    let hwnd = find_daemon_hwnd();
+    if hwnd.is_null() {
+        return false;
+    }
+    unsafe {
+        PostMessageW(hwnd, tray::WM_DAEMON_TOGGLE_PAUSE, 0, 0);
+    }
+    true
+}
+
+/// Spawn our own executable in ultra-light `--daemon` mode (NO OpenGL / NO egui GUI RAM!).
+pub fn spawn_background_daemon() -> Result<(), String> {
+    stop_background_daemon();
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    std::process::Command::new(exe)
+        .arg("--daemon")
+        .spawn()
+        .map_err(|e| format!("Không khởi chạy được tiến trình nền: {}", e))?;
+    Ok(())
 }
 
 pub fn to_wide(s: &str) -> Vec<u16> {
@@ -324,10 +387,6 @@ impl ThemeRuntime {
         let next = !prev;
         self.paused.store(next, std::sync::atomic::Ordering::Relaxed);
         next
-    }
-
-    pub fn is_paused(&self) -> bool {
-        self.paused.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     pub fn restore_defaults(&self, include_shortcut_arrow: bool) -> Result<(), String> {

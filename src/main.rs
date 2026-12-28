@@ -48,18 +48,13 @@ fn main() {
     env_logger::init();
     let args: Vec<String> = std::env::args().collect();
 
-    // 1. Elevated Shortcut Arrow Helper (--set-shortcut-arrow <default|ico_path> [--user-local <path>])
+    // 1. Elevated Shortcut Arrow Helper (fast <50ms registry + ProgramData ICO copy ONLY!)
     if let Some(pos) = args.iter().position(|a| a == "--set-shortcut-arrow") {
         let target = args.get(pos + 1).map(|s| s.as_str()).unwrap_or("default");
-        let user_local = args
-            .iter()
-            .position(|a| a == "--user-local")
-            .and_then(|p| args.get(p + 1))
-            .map(|s| s.as_str());
         let res = if target.eq_ignore_ascii_case("default") {
-            shortcut_arrow::apply_shortcut_arrow_elevated_full(None, user_local)
+            shortcut_arrow::write_shell_icon_registry_only(None)
         } else {
-            shortcut_arrow::apply_shortcut_arrow_elevated_full(Some(target), user_local)
+            shortcut_arrow::write_shell_icon_registry_only(Some(target))
         };
         if res.is_err() {
             std::process::exit(1);
@@ -120,6 +115,7 @@ fn main() {
 
     // 4. Restore Defaults CLI
     if args.iter().any(|a| a == "--restore-defaults") {
+        win32::stop_background_daemon();
         let manager = ThemeManager::new();
         let runtime = ThemeRuntime::new(manager.cache_dir.clone(), manager.icons_dir.clone());
         let _ = runtime.restore_defaults(true);
@@ -171,24 +167,20 @@ fn main() {
     let app_ico = manager.icons_dir.join("app_icon.ico");
     let _ = ensure_app_icon_ico(&app_ico);
 
-    let runtime = Arc::new(ThemeRuntime::new(
-        manager.cache_dir.clone(),
-        manager.icons_dir.clone(),
-    ));
-
-    if let Some(pos) = args.iter().position(|a| a == "--apply") {
-        if let Some(query) = args.get(pos + 1) {
-            if let Some(t) = manager.find_by_id_or_name(query) {
-                let _ = manager.set_active_theme_id(Some(t.id.clone()));
-                let _ = runtime.apply_theme(&t, &manager.settings, false);
-            }
-        }
-    } else if let Some(active) = manager.get_active_theme() {
-        let _ = runtime.apply_theme(&active, &manager.settings, false);
-    }
-
-    // Headless background daemon mode (--daemon)
+    // Headless ultra-light background daemon mode (--daemon): ZERO OpenGL / ZERO egui RAM!
     if args.iter().any(|a| a == "--daemon") {
+        // Ensure only one daemon runs
+        win32::stop_background_daemon();
+
+        let runtime = Arc::new(ThemeRuntime::new(
+            manager.cache_dir.clone(),
+            manager.icons_dir.clone(),
+        ));
+        if let Some(active) = manager.get_active_theme() {
+            let _ = runtime.apply_theme(&active, &manager.settings, false);
+        }
+        win32::trim_process_working_set();
+
         let (tx, rx) = mpsc::channel::<TrayCommand>();
         let mut tray = SystemTray::spawn(app_ico.clone(), tx);
 
@@ -215,33 +207,39 @@ fn main() {
         return;
     }
 
-    // Studio GUI + System Tray
-    let (tray_tx, tray_rx) = mpsc::channel::<TrayCommand>();
-    let mut tray = SystemTray::spawn(app_ico.clone(), tray_tx);
+    // Optional CLI --apply "<theme>" -> saves active theme & launches lightweight daemon
+    if let Some(pos) = args.iter().position(|a| a == "--apply") {
+        if let Some(query) = args.get(pos + 1) {
+            if let Some(t) = manager.find_by_id_or_name(query) {
+                let _ = manager.set_active_theme_id(Some(t.id.clone()));
+                let _ = win32::spawn_background_daemon();
+            }
+        }
+        return;
+    }
 
+    // Pure Studio Configuration GUI (no duplicate video/tray threads; closing X frees 100% of GUI RAM!)
     let icon_data = load_eframe_window_icon(&app_ico);
     let mut viewport = egui::ViewportBuilder::default()
         .with_title("Win11 Theme Studio — Tùy biến Nền & Icon Windows 11")
-        .with_inner_size([1100.0, 740.0])
-        .with_min_inner_size([880.0, 600.0]);
+        .with_inner_size([1060.0, 720.0])
+        .with_min_inner_size([860.0, 580.0])
+        .with_resizable(true);
     if let Some(ic) = icon_data {
         viewport = viewport.with_icon(ic);
     }
 
     let native_options = eframe::NativeOptions {
         viewport,
+        centered: true,
         ..Default::default()
     };
 
-    let rt_for_ui = runtime.clone();
     let _ = eframe::run_native(
         "Win11 Theme Studio",
         native_options,
-        Box::new(move |cc| Ok(Box::new(StudioApp::new(cc, manager, rt_for_ui, Some(tray_rx))))),
+        Box::new(move |cc| Ok(Box::new(StudioApp::new(cc, manager)))),
     );
-
-    tray.stop();
-    runtime.shutdown();
 }
 
 fn load_eframe_window_icon(ico_path: &std::path::Path) -> Option<Arc<egui::IconData>> {
@@ -378,7 +376,7 @@ mod tests {
             .expect("generate sample mp4");
         assert!(status.success());
 
-        let mut reader = MfVideoReader::open(&tmp_mp4).expect("MfVideoReader GPU open");
+        let mut reader = MfVideoReader::open(&tmp_mp4, None).expect("MfVideoReader GPU open");
         assert_eq!((reader.src_w, reader.src_h), (320, 180));
         let mut bgra = vec![0u8; (reader.src_w * reader.src_h * 4) as usize];
 

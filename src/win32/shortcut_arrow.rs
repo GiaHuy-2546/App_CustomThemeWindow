@@ -5,10 +5,11 @@ use std::process::Command;
 use winreg::enums::*;
 use winreg::RegKey;
 use windows_sys::Win32::UI::Shell::{SHChangeNotify, SHCNE_ASSOCCHANGED, SHCNF_IDLIST};
+use windows_sys::Win32::UI::WindowsAndMessaging::{FindWindowExW, FindWindowW};
 
 use crate::image_proc::{render_shortcut_badge_rgba, save_rgba_as_ico};
 use crate::theme::{ShortcutArrowConfig, ShortcutArrowMode};
-use crate::win32::{is_elevated, run_elevated_self_and_wait};
+use crate::win32::{is_elevated, run_elevated_self_and_wait, to_wide};
 
 const SHELL_ICONS_SUBKEY: &str =
     r"SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\Shell Icons";
@@ -22,25 +23,21 @@ pub fn system_shortcut_ico_path() -> PathBuf {
         .join("shortcut_arrow.ico")
 }
 
-/// Apply shortcut arrow customization (hide or customize bottom-left shortcut overlay).
-/// Automatically handles UAC elevation, writes Shell Icons\29, clears Windows 11 iconcache*.db,
-/// and restarts Explorer so changes take effect IMMEDIATELY!
+/// Apply shortcut arrow customization (hide or replace bottom-left arrow):
+/// 1) Write HKLM\...\Explorer\Shell Icons\29 (via quick 50ms UAC helper if not elevated)
+/// 2) From the NORMAL (non-elevated) user process: stop Explorer, wipe iconcache*.db,
+///    and restart explorer.exe cleanly at normal user integrity level!
 pub fn apply_shortcut_arrow(
     cfg: &ShortcutArrowConfig,
     icons_dir: &Path,
 ) -> Result<String, String> {
-    let user_local = std::env::var("LOCALAPPDATA").unwrap_or_default();
-
     if cfg.mode == ShortcutArrowMode::SystemDefault {
         if is_elevated() {
-            apply_shortcut_arrow_elevated_full(None, Some(&user_local))?;
+            write_shell_icon_registry_only(None)?;
         } else {
-            let args = format!(
-                "--set-shortcut-arrow default --user-local \"{}\"",
-                user_local
-            );
-            run_elevated_self_and_wait(&args, true)?;
+            run_elevated_self_and_wait("--set-shortcut-arrow default", true)?;
         }
+        clear_icon_cache_and_restart_explorer_as_user()?;
         return Ok("Đã khôi phục mũi tên shortcut mặc định Windows 11.".to_string());
     }
 
@@ -52,45 +49,41 @@ pub fn apply_shortcut_arrow(
 
     let staging_str = staging_ico.to_string_lossy().to_string();
     if is_elevated() {
-        apply_shortcut_arrow_elevated_full(Some(&staging_str), Some(&user_local))?;
+        write_shell_icon_registry_only(Some(&staging_str))?;
     } else {
-        let args = format!(
-            "--set-shortcut-arrow \"{}\" --user-local \"{}\"",
-            staging_str, user_local
-        );
+        let args = format!("--set-shortcut-arrow \"{}\"", staging_str);
         run_elevated_self_and_wait(&args, true)?;
     }
 
     // Verify Registry write actually took effect
     if !has_custom_shortcut_arrow() {
         return Err(
-            "Không thể ghi khóa Shell Icons\\29 (có thể đã hủy UAC hoặc bị phần mềm bảo mật chặn)."
+            "Không thể ghi khóa Shell Icons\\29 (có thể bạn đã hủy UAC hoặc bị chặn quyền)."
                 .to_string(),
         );
     }
 
+    // Clear Windows 11 iconcache*.db and restart Explorer cleanly as normal user!
+    clear_icon_cache_and_restart_explorer_as_user()?;
+
     let label = match cfg.mode {
-        ShortcutArrowMode::Hidden => "Đã ẩn hoàn toàn mũi tên shortcut và làm mới bộ nhớ đệm Icon!",
-        _ => "Đã áp dụng biểu tượng mũi tên shortcut mới và làm mới Windows Explorer!",
+        ShortcutArrowMode::Hidden => "Đã ẩn hoàn toàn mũi tên shortcut và làm mới Icon Cache!",
+        _ => "Đã thay đổi biểu tượng mũi tên shortcut và làm mới Windows Explorer!",
     };
     Ok(label.to_string())
 }
 
-/// Restore default Windows shortcut arrow (used during Uninstall / Restore Defaults).
 pub fn restore_default_shortcut_arrow() -> Result<(), String> {
     if !has_custom_shortcut_arrow() {
         return Ok(());
     }
-    let user_local = std::env::var("LOCALAPPDATA").unwrap_or_default();
     if is_elevated() {
-        apply_shortcut_arrow_elevated_full(None, Some(&user_local))
+        write_shell_icon_registry_only(None)?;
     } else {
-        let args = format!(
-            "--set-shortcut-arrow default --user-local \"{}\"",
-            user_local
-        );
-        run_elevated_self_and_wait(&args, true)
+        run_elevated_self_and_wait("--set-shortcut-arrow default", true)?;
     }
+    let _ = clear_icon_cache_and_restart_explorer_as_user();
+    Ok(())
 }
 
 pub fn has_custom_shortcut_arrow() -> bool {
@@ -100,14 +93,9 @@ pub fn has_custom_shortcut_arrow() -> bool {
     false
 }
 
-/// Runs inside an elevated process:
-/// 1. Copies staging `.ico` to `C:\ProgramData\Win11ThemeStudio\shortcut_arrow.ico`
-/// 2. Writes (or deletes) `HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\Shell Icons\29`
-/// 3. Stops Explorer, deletes `%LocalAppData%\Microsoft\Windows\Explorer\iconcache*.db`, and restarts Explorer!
-pub fn apply_shortcut_arrow_elevated_full(
-    staging_ico: Option<&str>,
-    user_local_appdata: Option<&str>,
-) -> Result<(), String> {
+/// Runs inside the elevated helper ONLY: fast (< 50ms) ProgramData copy + HKLM Shell Icons\29 write/delete.
+/// Does NOT restart explorer.exe from an elevated context!
+pub fn write_shell_icon_registry_only(staging_ico: Option<&str>) -> Result<(), String> {
     let hklm = RegKey::predef(HKEY_LOCAL_MACHINE);
     let (key, _) = hklm
         .create_subkey(SHELL_ICONS_SUBKEY)
@@ -131,27 +119,20 @@ pub fn apply_shortcut_arrow_elevated_full(
             let _ = std::fs::remove_file(dest);
         }
     }
-
-    // Clear Windows 11 icon cache DB files and restart Explorer so changes appear immediately!
-    clear_icon_cache_and_restart_explorer(user_local_appdata)?;
-    refresh_shell_icons();
     Ok(())
 }
 
-pub fn clear_icon_cache_and_restart_explorer(user_local_appdata: Option<&str>) -> Result<(), String> {
+/// Stops Explorer, deletes `%LocalAppData%\Microsoft\Windows\Explorer\iconcache*.db`,
+/// restarts `explorer.exe` cleanly as the current user, and waits until Desktop (`Progman`) is ready!
+pub fn clear_icon_cache_and_restart_explorer_as_user() -> Result<(), String> {
     let _ = Command::new("taskkill")
         .args(["/F", "/IM", "explorer.exe"])
         .creation_flags(CREATE_NO_WINDOW)
         .output();
-    std::thread::sleep(std::time::Duration::from_millis(550));
+    std::thread::sleep(std::time::Duration::from_millis(600));
 
-    // Delete iconcache*.db files while Explorer is stopped (so files aren't locked!)
-    let local = user_local_appdata
-        .filter(|s| !s.trim().is_empty())
-        .map(PathBuf::from)
-        .or_else(|| std::env::var("LOCALAPPDATA").ok().map(PathBuf::from));
-
-    if let Some(local_dir) = local {
+    if let Ok(local) = std::env::var("LOCALAPPDATA") {
+        let local_dir = PathBuf::from(local);
         let _ = std::fs::remove_file(local_dir.join("IconCache.db"));
         let explorer_cache = local_dir
             .join("Microsoft")
@@ -167,11 +148,28 @@ pub fn clear_icon_cache_and_restart_explorer(user_local_appdata: Option<&str>) -
         }
     }
 
-    // Restart Explorer cleanly
     Command::new("explorer.exe")
         .spawn()
         .map_err(|e| format!("Không thể khởi động lại Explorer: {}", e))?;
-    std::thread::sleep(std::time::Duration::from_millis(900));
+
+    // Wait up to 4 seconds for Progman + SHELLDLL_DefView to come back ready
+    let prog_cls = to_wide("Progman");
+    let prog_title = to_wide("Program Manager");
+    let def_cls = to_wide("SHELLDLL_DefView");
+    for _ in 0..20 {
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        unsafe {
+            let p = FindWindowW(prog_cls.as_ptr(), prog_title.as_ptr());
+            if !p.is_null() {
+                let d = FindWindowExW(p, std::ptr::null_mut(), def_cls.as_ptr(), std::ptr::null());
+                if !d.is_null() {
+                    break;
+                }
+            }
+        }
+    }
+
+    refresh_shell_icons();
     Ok(())
 }
 
@@ -191,5 +189,5 @@ pub fn refresh_shell_icons() {
 }
 
 pub fn restart_explorer() -> Result<(), String> {
-    clear_icon_cache_and_restart_explorer(None)
+    clear_icon_cache_and_restart_explorer_as_user()
 }

@@ -165,6 +165,13 @@ unsafe fn attr_set_uint32(obj: *mut c_void, key: &Guid, val: u32) -> HRESULT {
 }
 
 #[inline]
+unsafe fn attr_set_uint64(obj: *mut c_void, key: &Guid, val: u64) -> HRESULT {
+    let f: unsafe extern "system" fn(*mut c_void, *const Guid, u64) -> HRESULT =
+        std::mem::transmute(vtbl_slot(obj, 22));
+    f(obj, key, val)
+}
+
+#[inline]
 unsafe fn attr_set_guid(obj: *mut c_void, key: &Guid, val: &Guid) -> HRESULT {
     let f: unsafe extern "system" fn(*mut c_void, *const Guid, *const Guid) -> HRESULT =
         std::mem::transmute(vtbl_slot(obj, 24));
@@ -290,7 +297,7 @@ pub struct MfVideoReader {
 unsafe impl Send for MfVideoReader {}
 
 impl MfVideoReader {
-    pub fn open(video_path: &Path) -> Result<Self, String> {
+    pub fn open(video_path: &Path, max_height: Option<u32>) -> Result<Self, String> {
         let api = load_mf_api()?;
         unsafe {
             let _ = (api.co_init_ex)(std::ptr::null_mut(), COINIT_MULTITHREADED);
@@ -305,7 +312,6 @@ impl MfVideoReader {
                 (api.mf_shutdown)();
                 return Err(format!("MFCreateAttributes thất bại (0x{:08X})", hr as u32));
             }
-            // Enable GPU hardware video decoding (DXVA / NVDEC / QuickSync / VCN) + RGB32 conversion!
             let _ = attr_set_uint32(attrs, &MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING, 1);
             let _ = attr_set_uint32(attrs, &MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, 1);
 
@@ -324,6 +330,27 @@ impl MfVideoReader {
                 ));
             }
 
+            // Read native dimensions first so we can request hardware downscaling for Eco 720p mode!
+            let mut native_w = 0u32;
+            let mut native_h = 0u32;
+            {
+                let mut cur_t: *mut c_void = std::ptr::null_mut();
+                if reader_get_current_media_type(
+                    reader,
+                    MF_SOURCE_READER_FIRST_VIDEO_STREAM,
+                    &mut cur_t,
+                ) >= 0
+                    && !cur_t.is_null()
+                {
+                    let mut packed = 0u64;
+                    if attr_get_uint64(cur_t, &MF_MT_FRAME_SIZE, &mut packed) >= 0 {
+                        native_w = (packed >> 32) as u32;
+                        native_h = (packed & 0xFFFF_FFFF) as u32;
+                    }
+                    com_release(cur_t);
+                }
+            }
+
             let mut req_type: *mut c_void = std::ptr::null_mut();
             let hr = (api.mf_create_media_type)(&mut req_type);
             if hr < 0 || req_type.is_null() {
@@ -334,12 +361,42 @@ impl MfVideoReader {
             let _ = attr_set_guid(req_type, &MF_MT_MAJOR_TYPE, &MF_MEDIA_TYPE_VIDEO);
             let _ = attr_set_guid(req_type, &MF_MT_SUBTYPE, &MF_VIDEO_FORMAT_RGB32);
 
-            let hr = reader_set_current_media_type(
+            // If Eco/Balanced max_height < native_h, ask Media Foundation's video processor to downscale!
+            let mut scaled_requested = false;
+            if let Some(mh) = max_height {
+                if native_h > mh && native_w > 0 {
+                    let new_h = (mh & !1).max(240);
+                    let new_w = (((native_w as f64 * new_h as f64 / native_h as f64).round() as u32)
+                        & !1)
+                        .max(320);
+                    let packed = ((new_w as u64) << 32) | (new_h as u64);
+                    let _ = attr_set_uint64(req_type, &MF_MT_FRAME_SIZE, packed);
+                    scaled_requested = true;
+                }
+            }
+
+            let mut hr = reader_set_current_media_type(
                 reader,
                 MF_SOURCE_READER_FIRST_VIDEO_STREAM,
                 req_type,
             );
             com_release(req_type);
+
+            // Fallback to native resolution if MFT declined scaled output
+            if hr < 0 && scaled_requested {
+                let mut fb_type: *mut c_void = std::ptr::null_mut();
+                if (api.mf_create_media_type)(&mut fb_type) >= 0 && !fb_type.is_null() {
+                    let _ = attr_set_guid(fb_type, &MF_MT_MAJOR_TYPE, &MF_MEDIA_TYPE_VIDEO);
+                    let _ = attr_set_guid(fb_type, &MF_MT_SUBTYPE, &MF_VIDEO_FORMAT_RGB32);
+                    hr = reader_set_current_media_type(
+                        reader,
+                        MF_SOURCE_READER_FIRST_VIDEO_STREAM,
+                        fb_type,
+                    );
+                    com_release(fb_type);
+                }
+            }
+
             if hr < 0 {
                 com_release(reader);
                 (api.mf_shutdown)();
@@ -505,7 +562,7 @@ impl Drop for MfVideoReader {
 
 /// Extract a quick preview thumbnail frame using native Windows Media Foundation.
 pub fn extract_thumbnail_mf(video_path: &Path, width: u32, height: u32) -> Result<RgbaImage, String> {
-    let mut reader = MfVideoReader::open(video_path)?;
+    let mut reader = MfVideoReader::open(video_path, Some(360))?;
     let mut bgra = vec![0u8; (reader.src_w * reader.src_h * 4) as usize];
     let mut got = false;
     for _ in 0..4 {

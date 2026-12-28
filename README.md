@@ -32,10 +32,10 @@ Mọi thứ (giao diện, trình phát Video GPU Windows Media Foundation, khung
 
 ## Tính năng nổi bật
 
-### 1. Nền Desktop Tĩnh & Động (Tối ưu GPU & Tiết kiệm CPU)
+### 1. Nền Desktop Tĩnh & Động (Tối ưu GPU & Tiết kiệm CPU/RAM)
 - Hỗ trợ **Ảnh tĩnh** (`PNG`, `JPG`, `WEBP`, `BMP`), **Ảnh động `GIF`**, **Video động** (`MP4`, `MOV`, `WMV`, `AVI`) và **Màu đơn / Gradient**.
-- **Giải mã phần cứng GPU bằng Windows 11 Media Foundation tích hợp sẵn:** không cần cài thêm FFmpeg, truyền trực tiếp bộ đệm BGRA (zero-allocation), co giãn phần cứng `StretchBlt` và dùng bảng tra màu LUT 256 mức siêu nhẹ.
-- **Tự động tạm dừng (0% CPU)** ngay khi bạn phóng to ứng dụng (trình duyệt, code, game...) che màn hình Desktop và tự phát lại tức thì khi quay về Desktop.
+- **Tách riêng tiến trình chạy nền siêu nhẹ (`--daemon`):** sau khi bấm **Áp dụng lên Desktop**, bạn có thể **đóng cửa sổ Studio** để giải phóng toàn bộ RAM giao diện OpenGL — chế độ ảnh tĩnh + khung icon chỉ tốn **~0% CPU và < 1 MB RAM**; chế độ Video động tự tạm dừng về **0% CPU** ngay khi bạn phóng to cửa sổ làm việc hay chơi game.
+- **Giải mã phần cứng GPU bằng Windows 11 Media Foundation tích hợp sẵn:** không cần cài thêm FFmpeg, hỗ trợ chọn mức tiết kiệm CPU/RAM (`720p 24 FPS` / `1080p 24 FPS` / `Gốc`), dùng bảng tra màu LUT 256 mức siêu nhẹ.
 - Tương thích hoàn toàn **Windows 11 21H2–26H2 (build 26100–26300+)**.
 
 ---
