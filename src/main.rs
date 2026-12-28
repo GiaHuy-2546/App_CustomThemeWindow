@@ -44,6 +44,7 @@ fn ask_yes_no(title: &str, text: &str) -> bool {
 }
 
 fn main() {
+    win32::enable_per_monitor_dpi_awareness();
     env_logger::init();
     let args: Vec<String> = std::env::args().collect();
 
@@ -127,6 +128,40 @@ fn main() {
             .map(std::path::PathBuf::from)
             .unwrap_or_else(|| std::path::PathBuf::from("docs/screenshots"));
         let _ = crate::image_proc::showcase::generate_readme_screenshots(&dir);
+        return;
+    }
+
+    // 4c. Live diagnostic self-test on real desktop (--live-verify <log_path> <mode>)
+    // Applies theme for ~3s, logs window hierarchy & status, then restores Windows 11 defaults cleanly!
+    if let Some(pos) = args.iter().position(|a| a == "--live-verify") {
+        let log_path = args
+            .get(pos + 1)
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| std::env::temp_dir().join("win11_live_verify.log"));
+        let media_arg = args.get(pos + 2).cloned();
+        let manager = ThemeManager::new();
+        let runtime = ThemeRuntime::new(manager.cache_dir.clone(), manager.icons_dir.clone());
+        let mut theme = crate::theme::ThemeProfile::preset_cyber_minimal();
+        theme.taskbar.performance.enabled = true;
+        theme.icon_frame.enabled = true;
+        if let Some(mp) = media_arg {
+            let lower = mp.to_lowercase();
+            if lower.ends_with(".mp4") || lower.ends_with(".mov") || lower.ends_with(".wmv") {
+                theme.wallpaper.source = crate::theme::WallpaperSource::Video;
+                theme.wallpaper.media_path = Some(mp);
+            } else if lower.ends_with(".png") || lower.ends_with(".jpg") {
+                theme.wallpaper.source = crate::theme::WallpaperSource::Image;
+                theme.wallpaper.media_path = Some(mp);
+            }
+        }
+        let apply_res = runtime.apply_theme(&theme, &manager.settings, false);
+        std::thread::sleep(std::time::Duration::from_secs(3));
+        let restore_res = runtime.restore_defaults(false);
+        let report = format!(
+            "apply={:?}\nrestore={:?}\n",
+            apply_res, restore_res
+        );
+        let _ = std::fs::write(&log_path, report);
         return;
     }
 

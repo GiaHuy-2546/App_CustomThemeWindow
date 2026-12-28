@@ -6,10 +6,11 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use image::RgbaImage;
-use windows_sys::Win32::Foundation::{BOOL, HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows_sys::Win32::Foundation::{BOOL, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::{
-    BitBlt, CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, GetDC, ReleaseDC,
-    SelectObject, BI_RGB, BITMAPINFO, BITMAPINFOHEADER, DIB_RGB_COLORS, SRCCOPY,
+    BeginPaint, BitBlt, CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, EndPaint,
+    GetDC, InvalidateRect, MapWindowPoints, ReleaseDC, SelectObject, BI_RGB, BITMAPINFO,
+    BITMAPINFOHEADER, DIB_RGB_COLORS, HDC, PAINTSTRUCT, SRCCOPY,
 };
 use windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory;
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -21,12 +22,13 @@ use windows_sys::Win32::System::Threading::{
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, EnumWindows, FindWindowExW,
-    FindWindowW, GetWindowLongPtrW, GetWindowThreadProcessId, PeekMessageW, PostMessageW,
-    RegisterClassW, SendMessageTimeoutW, SendMessageW, SetLayeredWindowAttributes, SetParent,
-    SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage, GWL_EXSTYLE, GWL_STYLE,
-    LWA_ALPHA, MSG, PM_REMOVE, SMTO_NORMAL, SWP_NOACTIVATE, SWP_SHOWWINDOW, SW_SHOW, WM_CLOSE,
-    WM_DESTROY, WNDCLASSW, WS_CHILD, WS_CLIPSIBLINGS, WS_EX_LAYERED, WS_EX_NOACTIVATE,
-    WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT, WS_POPUP, WS_VISIBLE,
+    FindWindowW, GetWindow, GetWindowLongPtrW, GetWindowRect, GetWindowThreadProcessId,
+    PeekMessageW, PostMessageW, RegisterClassW, SendMessageTimeoutW, SendMessageW,
+    SetLayeredWindowAttributes, SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage,
+    GWLP_USERDATA, GW_HWNDPREV, LWA_ALPHA, MSG, PM_REMOVE, SMTO_NORMAL, SWP_NOACTIVATE,
+    SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SW_SHOWNOACTIVATE, WM_CLOSE, WM_DESTROY,
+    WM_ERASEBKGND, WM_PAINT, WNDCLASSW, WS_CHILD, WS_CLIPSIBLINGS, WS_EX_LAYERED,
+    WS_EX_TRANSPARENT, WS_VISIBLE,
 };
 
 use crate::image_proc::video::{find_ffmpeg, VideoFrameStream};
@@ -34,10 +36,11 @@ use crate::image_proc::{
     apply_color_adjust, fit_image_to_canvas, load_static_image, render_icon_frame,
     render_static_wallpaper, GifAnimation,
 };
-use crate::theme::{IconFrameConfig, IconFrameSource, WallpaperConfig, WallpaperSource};
+use crate::theme::{FitMode, IconFrameConfig, IconFrameSource, WallpaperConfig, WallpaperSource};
 use crate::win32::{
-    get_current_windows_wallpaper_path, get_primary_screen_size, get_virtual_screen_rect,
-    is_fullscreen_app_active, set_native_windows_wallpaper, to_wide,
+    backup_original_wallpaper_if_needed, get_current_windows_wallpaper_path,
+    get_primary_screen_size, get_virtual_screen_rect, is_fullscreen_app_active,
+    set_native_windows_wallpaper, to_wide,
 };
 
 const LVM_GETITEMCOUNT: u32 = 0x1004;
@@ -45,7 +48,7 @@ const LVM_GETITEMRECT: u32 = 0x100E;
 const LVIR_BOUNDS: i32 = 0;
 const LVIR_ICON: i32 = 1;
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct DesktopIconRect {
     left: i32,
     top: i32,
@@ -55,8 +58,16 @@ struct DesktopIconRect {
 
 struct DesktopLayerTarget {
     parent_hwnd: HWND,
-    insert_after_defview: Option<HWND>,
+    def_view: HWND,
+    child_workerw: HWND,
     listview_hwnd: HWND,
+    is_raised_desktop: bool,
+}
+
+struct PaintState {
+    mem_dc: HDC,
+    width: i32,
+    height: i32,
 }
 
 unsafe extern "system" fn desktop_wnd_proc(
@@ -66,6 +77,20 @@ unsafe extern "system" fn desktop_wnd_proc(
     lparam: LPARAM,
 ) -> LRESULT {
     match msg {
+        WM_ERASEBKGND => 1,
+        WM_PAINT => {
+            let mut ps: PAINTSTRUCT = std::mem::zeroed();
+            let hdc = BeginPaint(hwnd, &mut ps);
+            let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const PaintState;
+            if !ptr.is_null() {
+                let st = &*ptr;
+                if !st.mem_dc.is_null() {
+                    BitBlt(hdc, 0, 0, st.width, st.height, st.mem_dc, 0, 0, SRCCOPY);
+                }
+            }
+            EndPaint(hwnd, &ps);
+            0
+        }
         WM_DESTROY => 0,
         _ => DefWindowProcW(hwnd, msg, wparam, lparam),
     }
@@ -88,16 +113,22 @@ unsafe extern "system" fn enum_find_defview(hwnd: HWND, lparam: LPARAM) -> BOOL 
     1
 }
 
-/// Locate the Windows 11 desktop wallpaper layer (handles BOTH Win11 24H2+ raised Progman AND classic WorkerW!)
+/// Locate the Windows 11 desktop layer cleanly for BOTH:
+/// - Win11 24H2 / 25H2 / 26H2 (build 26100–26300+): Raised desktop where Progman directly contains
+///   BOTH SHELLDLL_DefView (top) and child WorkerW (bottom).
+/// - Classic Win10 / Win11 <= 23H2: Top-level WorkerW sibling behind the WorkerW holding SHELLDLL_DefView.
 fn locate_desktop_layer() -> Option<DesktopLayerTarget> {
     unsafe {
         let progman_cls = to_wide("Progman");
-        let progman = FindWindowW(progman_cls.as_ptr(), std::ptr::null());
+        let progman_title = to_wide("Program Manager");
+        let mut progman = FindWindowW(progman_cls.as_ptr(), progman_title.as_ptr());
+        if progman.is_null() {
+            progman = FindWindowW(progman_cls.as_ptr(), std::ptr::null());
+        }
         if progman.is_null() {
             return None;
         }
 
-        // Ask Explorer to spawn/split WorkerW behind desktop icons
         let mut result: usize = 0;
         SendMessageTimeoutW(
             progman,
@@ -113,7 +144,7 @@ fn locate_desktop_layer() -> Option<DesktopLayerTarget> {
         let lv_cls = to_wide("SysListView32");
         let worker_cls = to_wide("WorkerW");
 
-        // Check Win11 24H2+ raised desktop (SHELLDLL_DefView directly inside Progman)
+        // Case 1: Windows 11 24H2–26H2 Raised Desktop (SHELLDLL_DefView directly inside Progman)
         let direct_def = FindWindowExW(
             progman,
             std::ptr::null_mut(),
@@ -127,14 +158,22 @@ fn locate_desktop_layer() -> Option<DesktopLayerTarget> {
                 lv_cls.as_ptr(),
                 std::ptr::null(),
             );
+            let child_workerw = FindWindowExW(
+                progman,
+                std::ptr::null_mut(),
+                worker_cls.as_ptr(),
+                std::ptr::null(),
+            );
             return Some(DesktopLayerTarget {
                 parent_hwnd: progman,
-                insert_after_defview: Some(direct_def),
+                def_view: direct_def,
+                child_workerw,
                 listview_hwnd: listview,
+                is_raised_desktop: true,
             });
         }
 
-        // Classic Win10 / Win11 <= 23H2 topology
+        // Case 2: Classic Win10 / Win11 <= 23H2 topology
         let mut ctx = FindDefViewCtx {
             def_view: std::ptr::null_mut(),
             worker_with_defview: std::ptr::null_mut(),
@@ -157,8 +196,10 @@ fn locate_desktop_layer() -> Option<DesktopLayerTarget> {
             if !target_worker.is_null() {
                 return Some(DesktopLayerTarget {
                     parent_hwnd: target_worker,
-                    insert_after_defview: None,
+                    def_view: ctx.def_view,
+                    child_workerw: std::ptr::null_mut(),
                     listview_hwnd: listview,
+                    is_raised_desktop: false,
                 });
             }
         }
@@ -167,8 +208,12 @@ fn locate_desktop_layer() -> Option<DesktopLayerTarget> {
     }
 }
 
-/// Query exact screen coordinates of every desktop icon from Explorer's SysListView32.
-fn query_desktop_icon_rects(listview: HWND, include_label: bool) -> Vec<DesktopIconRect> {
+/// Query exact icon rectangles from Explorer's SysListView32 mapped directly into `parent_hwnd` client coords.
+fn query_desktop_icon_rects(
+    listview: HWND,
+    parent_hwnd: HWND,
+    include_label: bool,
+) -> Vec<DesktopIconRect> {
     if listview.is_null() {
         return Vec::new();
     }
@@ -211,7 +256,6 @@ fn query_desktop_icon_rects(listview: HWND, include_label: bool) -> Vec<DesktopI
         let code = if include_label { LVIR_BOUNDS } else { LVIR_ICON };
 
         for i in 0..count {
-            // Write code into remote RECT.left before LVM_GETITEMRECT
             local_rect.left = code;
             let mut written: usize = 0;
             let w_ok = windows_sys::Win32::System::Diagnostics::Debug::WriteProcessMemory(
@@ -235,11 +279,18 @@ fn query_desktop_icon_rects(listview: HWND, include_label: bool) -> Vec<DesktopI
                     &mut read_bytes,
                 );
                 if r_ok != 0 && local_rect.right > local_rect.left && local_rect.bottom > local_rect.top {
+                    let mut pts = [
+                        POINT { x: local_rect.left, y: local_rect.top },
+                        POINT { x: local_rect.right, y: local_rect.bottom },
+                    ];
+                    if !parent_hwnd.is_null() {
+                        MapWindowPoints(listview, parent_hwnd, pts.as_mut_ptr(), 2);
+                    }
                     out.push(DesktopIconRect {
-                        left: local_rect.left,
-                        top: local_rect.top,
-                        right: local_rect.right,
-                        bottom: local_rect.bottom,
+                        left: pts[0].x,
+                        top: pts[0].y,
+                        right: pts[1].x,
+                        bottom: pts[1].y,
                     });
                 }
             }
@@ -251,8 +302,8 @@ fn query_desktop_icon_rects(listview: HWND, include_label: bool) -> Vec<DesktopI
     }
 }
 
-/// Fast alpha-blended blit of an RGBA frame onto a BGRA DIB buffer.
-fn composite_rgba_onto_bgra(
+/// Alpha-blend an RGBA icon frame onto an opaque BGRA DIB buffer.
+fn composite_rgba_onto_opaque_bgra(
     dst_bgra: &mut [u8],
     dst_w: i32,
     dst_h: i32,
@@ -301,8 +352,7 @@ fn composite_rgba_onto_bgra(
     }
 }
 
-/// Copy RGBA image into top-down BGRA DIB buffer.
-fn copy_rgba_to_bgra(src: &RgbaImage, dst_bgra: &mut [u8]) {
+fn copy_opaque_rgba_to_bgra(src: &RgbaImage, dst_bgra: &mut [u8]) {
     let raw = src.as_raw();
     let len = raw.len().min(dst_bgra.len());
     let mut i = 0;
@@ -368,21 +418,26 @@ impl DesktopEngine {
             return Ok("Nền & Khung icon ở chế độ mặc định".to_string());
         }
 
-        let needs_live_canvas = icon_frames_active
-            || matches!(
-                wallpaper.source,
-                WallpaperSource::Video | WallpaperSource::Gif
-            );
+        let mut summary_parts: Vec<String> = Vec::new();
+        let mut rendered_static_wp: Option<RgbaImage> = None;
 
-        // Fast native static wallpaper path (zero background RAM/CPU when no icon frames or animation)
-        if !needs_live_canvas && wallpaper_active {
+        // 1. Static Image or Solid Color wallpaper -> render & apply natively via SPI_SETDESKWALLPAPER!
+        if wallpaper_active
+            && matches!(
+                wallpaper.source,
+                WallpaperSource::Image | WallpaperSource::SolidColor
+            )
+        {
+            backup_original_wallpaper_if_needed(&self.cache_dir);
             let (sw, sh) = get_primary_screen_size();
-            let src_img = match wallpaper.source {
-                WallpaperSource::Image => wallpaper
+            let src_img = if wallpaper.source == WallpaperSource::Image {
+                let p = wallpaper
                     .media_path
                     .as_deref()
-                    .and_then(|p| load_static_image(Path::new(p)).ok()),
-                _ => None,
+                    .ok_or_else(|| "Bạn chưa chọn file ảnh nền Desktop.".to_string())?;
+                Some(load_static_image(Path::new(p))?)
+            } else {
+                None
             };
             let rendered = render_static_wallpaper(wallpaper, src_img.as_ref(), sw, sh);
             let out_png = self.cache_dir.join("active_wallpaper.png");
@@ -390,10 +445,27 @@ impl DesktopEngine {
                 .save(&out_png)
                 .map_err(|e| format!("Không lưu được ảnh nền tạm: {}", e))?;
             set_native_windows_wallpaper(&out_png)?;
-            return Ok("Đã áp dụng ảnh nền tĩnh".to_string());
+            rendered_static_wp = Some(rendered);
+            summary_parts.push("Đã đổi nền tĩnh Windows 11".to_string());
         }
 
-        // Optional FFmpeg fallback (Windows Media Foundation works natively without FFmpeg!)
+        let animated_wp = wallpaper_active
+            && matches!(wallpaper.source, WallpaperSource::Video | WallpaperSource::Gif);
+
+        if !animated_wp && !icon_frames_active {
+            return Ok(summary_parts.join(" + "));
+        }
+
+        if animated_wp
+            && wallpaper
+                .media_path
+                .as_deref()
+                .map(|s| s.trim().is_empty())
+                .unwrap_or(true)
+        {
+            return Err("Bạn chưa chọn file Video hoặc GIF cho nền Desktop.".to_string());
+        }
+
         let ffmpeg_bin = if wallpaper_active && wallpaper.source == WallpaperSource::Video {
             find_ffmpeg(ffmpeg_custom)
         } else {
@@ -406,20 +478,38 @@ impl DesktopEngine {
         let paused = self.paused.clone();
         let hwnd_slot = self.hwnd_slot.clone();
 
+        let (init_tx, init_rx) = std::sync::mpsc::channel::<Result<String, String>>();
+
         let handle = thread::spawn(move || {
             run_live_desktop_loop(
                 wp_cfg,
                 if_cfg,
+                animated_wp,
+                rendered_static_wp,
                 ffmpeg_bin,
                 pause_on_fullscreen,
                 stop_flag,
                 paused,
                 hwnd_slot,
+                init_tx,
             );
         });
 
         self.worker_thread = Some(handle);
-        Ok("Đã khởi chạy trình nền & khung icon trực tiếp trên Desktop".to_string())
+
+        match init_rx.recv_timeout(Duration::from_secs(4)) {
+            Ok(Ok(msg)) => {
+                if !msg.is_empty() {
+                    summary_parts.push(msg);
+                }
+                Ok(summary_parts.join(" + "))
+            }
+            Ok(Err(e)) => Err(e),
+            Err(_) => {
+                summary_parts.push("Đang chạy lớp nền/khung icon Desktop".to_string());
+                Ok(summary_parts.join(" + "))
+            }
+        }
     }
 }
 
@@ -429,32 +519,116 @@ impl Drop for DesktopEngine {
     }
 }
 
+fn ensure_z_order(hwnd: HWND, target: &DesktopLayerTarget, width: i32, height: i32, force: bool) {
+    unsafe {
+        if target.is_raised_desktop {
+            let need = force || GetWindow(hwnd, GW_HWNDPREV) != target.def_view;
+            if need {
+                // Verified on Win11 26H2 (26300): strictly sandwich between SHELLDLL_DefView (above) and child WorkerW (below)!
+                SetWindowPos(
+                    hwnd,
+                    target.def_view,
+                    0,
+                    0,
+                    width,
+                    height,
+                    SWP_NOACTIVATE | SWP_SHOWWINDOW,
+                );
+                if !target.child_workerw.is_null() {
+                    SetWindowPos(
+                        target.child_workerw,
+                        hwnd,
+                        0,
+                        0,
+                        0,
+                        0,
+                        SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE,
+                    );
+                }
+            }
+        } else if force {
+            SetWindowPos(
+                hwnd,
+                std::ptr::null_mut(),
+                0,
+                0,
+                width,
+                height,
+                SWP_NOACTIVATE | SWP_SHOWWINDOW,
+            );
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn run_live_desktop_loop(
     wp_cfg: WallpaperConfig,
     if_cfg: IconFrameConfig,
+    animated_wp: bool,
+    rendered_static_wp: Option<RgbaImage>,
     ffmpeg_bin: Option<PathBuf>,
     pause_on_fullscreen: bool,
     stop_flag: Arc<AtomicBool>,
     paused: Arc<AtomicBool>,
     hwnd_slot: Arc<std::sync::Mutex<isize>>,
+    init_tx: std::sync::mpsc::Sender<Result<String, String>>,
 ) {
     let target = match locate_desktop_layer() {
         Some(t) => t,
         None => {
-            log::warn!("Không tìm thấy Progman/WorkerW trên phiên Desktop hiện tại");
+            let _ = init_tx.send(Err(
+                "Không tìm thấy cửa sổ Progman/WorkerW của Windows Explorer.".to_string(),
+            ));
             return;
         }
     };
 
-    let (_vx, _vy, vw, vh) = get_virtual_screen_rect();
-    let width = vw.max(640) as u32;
-    let height = vh.max(480) as u32;
+    let (width, height) = unsafe {
+        let mut r: RECT = std::mem::zeroed();
+        if GetWindowRect(target.parent_hwnd, &mut r) != 0
+            && (r.right - r.left) > 320
+            && (r.bottom - r.top) > 240
+        {
+            ((r.right - r.left) as u32, (r.bottom - r.top) as u32)
+        } else {
+            let (_vx, _vy, vw, vh) = get_virtual_screen_rect();
+            (vw.max(640) as u32, vh.max(480) as u32)
+        }
+    };
 
-    // Preload media assets
-    let wp_active = wp_cfg.enabled && wp_cfg.source != WallpaperSource::SystemDefault;
     let if_active = if_cfg.enabled && if_cfg.source != IconFrameSource::Disabled;
 
-    let wp_gif = if wp_active && wp_cfg.source == WallpaperSource::Gif {
+    // Build base wallpaper layer (for static wallpaper or current Windows wallpaper under Icon Frames)
+    let static_base_wp: RgbaImage = if let Some(wp) = rendered_static_wp {
+        if wp.width() == width && wp.height() == height {
+            wp
+        } else {
+            fit_image_to_canvas(&wp, width, height, FitMode::Fill, 1.0, 0.0, 0.0, [0, 0, 0, 255])
+        }
+    } else if !animated_wp {
+        // Keep current Windows wallpaper underneath Icon Frames!
+        if let Some(sys_wp) = get_current_windows_wallpaper_path()
+            .and_then(|p| load_static_image(&p).ok())
+        {
+            fit_image_to_canvas(
+                &sys_wp,
+                width,
+                height,
+                FitMode::Fill,
+                1.0,
+                0.0,
+                0.0,
+                [0, 0, 0, 255],
+            )
+        } else {
+            RgbaImage::from_pixel(width, height, image::Rgba([28, 36, 52, 255]))
+        }
+    } else {
+        RgbaImage::from_pixel(width, height, image::Rgba([16, 20, 30, 255]))
+    };
+
+    // Load Animated Wallpaper (Video or GIF)
+    let wp_gif = if animated_wp && wp_cfg.source == WallpaperSource::Gif {
         wp_cfg
             .media_path
             .as_deref()
@@ -463,41 +637,9 @@ fn run_live_desktop_loop(
         None
     };
 
-    let static_wp_base: RgbaImage = if wp_active {
-        match wp_cfg.source {
-            WallpaperSource::Image => {
-                let src = wp_cfg
-                    .media_path
-                    .as_deref()
-                    .and_then(|p| load_static_image(Path::new(p)).ok());
-                render_static_wallpaper(&wp_cfg, src.as_ref(), width, height)
-            }
-            WallpaperSource::SolidColor => render_static_wallpaper(&wp_cfg, None, width, height),
-            _ => render_static_wallpaper(&wp_cfg, None, width, height),
-        }
-    } else {
-        // Keep current Windows wallpaper underneath our icon frames!
-        if let Some(sys_wp) = get_current_windows_wallpaper_path()
-            .and_then(|p| load_static_image(&p).ok())
-        {
-            fit_image_to_canvas(
-                &sys_wp,
-                width,
-                height,
-                crate::theme::FitMode::Fill,
-                1.0,
-                0.0,
-                0.0,
-                [0, 0, 0, 255],
-            )
-        } else {
-            RgbaImage::from_pixel(width, height, image::Rgba([16, 20, 32, 255]))
-        }
-    };
-
-    let mut video_stream = if wp_active && wp_cfg.source == WallpaperSource::Video {
+    let mut video_stream = if animated_wp && wp_cfg.source == WallpaperSource::Video {
         if let Some(mp) = wp_cfg.media_path.as_deref() {
-            VideoFrameStream::open_auto(
+            match VideoFrameStream::open_auto(
                 ffmpeg_bin.as_deref(),
                 Path::new(mp),
                 width,
@@ -507,8 +649,13 @@ fn run_live_desktop_loop(
                 wp_cfg.scale,
                 &wp_cfg.adjust,
                 wp_cfg.playback_speed,
-            )
-            .ok()
+            ) {
+                Ok(vs) => Some(vs),
+                Err(e) => {
+                    let _ = init_tx.send(Err(e));
+                    return;
+                }
+            }
         } else {
             None
         }
@@ -516,7 +663,7 @@ fn run_live_desktop_loop(
         None
     };
 
-    // Preload Icon Frame assets
+    // Load Icon Frame assets
     let if_gif = if if_active && if_cfg.source == IconFrameSource::Gif {
         if_cfg
             .media_path
@@ -540,7 +687,6 @@ fn run_live_desktop_loop(
         None
     };
 
-    // Pre-render GIF icon frames once for ultra-low CPU usage during desktop animation!
     let if_gif_rendered: Option<Vec<(RgbaImage, u32)>> = if_gif.as_ref().map(|anim| {
         anim.frames
             .iter()
@@ -552,10 +698,9 @@ fn run_live_desktop_loop(
         .map(|v| v.iter().map(|(_, d)| *d).sum::<u32>().max(16))
         .unwrap_or(100);
 
-    // Create Win32 canvas window attached to WorkerW / Progman
     unsafe {
         let hinstance = GetModuleHandleW(std::ptr::null());
-        let cls_name = to_wide("Win11ThemeStudioDesktopCanvas");
+        let cls_name = to_wide("Win11ThemeStudioDesktopLayerV3");
         let wc = WNDCLASSW {
             style: 0,
             lpfnWndProc: Some(desktop_wnd_proc),
@@ -570,75 +715,48 @@ fn run_live_desktop_loop(
         };
         RegisterClassW(&wc);
 
+        // Empirically verified on Windows 11 26H2 (26300):
+        // Create directly as WS_CHILD|WS_VISIBLE|WS_CLIPSIBLINGS inside Progman (or WorkerW)
+        // with WS_EX_LAYERED|WS_EX_TRANSPARENT + SetLayeredWindowAttributes(LWA_ALPHA, 255) + BitBlt/WM_PAINT!
+        // Note: Do NOT pass WS_EX_NOACTIVATE on a WS_CHILD window (CreateWindowExW rejects it!).
         let hwnd = CreateWindowExW(
-            WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT | WS_EX_LAYERED,
+            WS_EX_LAYERED | WS_EX_TRANSPARENT,
             cls_name.as_ptr(),
-            to_wide("Win11ThemeStudioCanvas").as_ptr(),
-            WS_POPUP | WS_VISIBLE | WS_CLIPSIBLINGS,
+            to_wide("Win11ThemeStudioDesktopLayer").as_ptr(),
+            WS_CHILD | WS_VISIBLE | WS_CLIPSIBLINGS,
             0,
             0,
             width as i32,
             height as i32,
-            std::ptr::null_mut(),
+            target.parent_hwnd,
             std::ptr::null_mut(),
             hinstance,
             std::ptr::null(),
         );
         if hwnd.is_null() {
+            let err = windows_sys::Win32::Foundation::GetLastError();
+            let _ = init_tx.send(Err(format!(
+                "Không tạo được cửa sổ lớp nền Desktop (Win32 error {}).",
+                err
+            )));
             return;
         }
         if let Ok(mut slot) = hwnd_slot.lock() {
             *slot = hwnd as isize;
         }
 
-        // Convert to child of desktop layer (required for Win11 24H2+ Progman composition)
         SetLayeredWindowAttributes(hwnd, 0, 255, LWA_ALPHA);
-        let style = GetWindowLongPtrW(hwnd, GWL_STYLE);
-        SetWindowLongPtrW(
-            hwnd,
-            GWL_STYLE,
-            (style & !(WS_POPUP as isize)) | (WS_CHILD as isize) | (WS_VISIBLE as isize),
-        );
-        let ex_style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
-        SetWindowLongPtrW(
-            hwnd,
-            GWL_EXSTYLE,
-            ex_style | (WS_EX_LAYERED as isize) | (WS_EX_TRANSPARENT as isize),
-        );
+        ensure_z_order(hwnd, &target, width as i32, height as i32, true);
+        ShowWindow(hwnd, SW_SHOWNOACTIVATE);
 
-        SetParent(hwnd, target.parent_hwnd);
-        if let Some(def_view) = target.insert_after_defview {
-            // Place immediately BEHIND SHELLDLL_DefView so icons draw on top!
-            SetWindowPos(
-                hwnd,
-                def_view,
-                0,
-                0,
-                width as i32,
-                height as i32,
-                SWP_NOACTIVATE | SWP_SHOWWINDOW,
-            );
-        } else {
-            SetWindowPos(
-                hwnd,
-                std::ptr::null_mut(),
-                0,
-                0,
-                width as i32,
-                height as i32,
-                SWP_NOACTIVATE | SWP_SHOWWINDOW,
-            );
-        }
-        ShowWindow(hwnd, SW_SHOW);
-
-        // Allocate top-down 32bpp DIBSection for fast double-buffered blitting
+        // Allocate persistent top-down 32bpp DIBSection for fast double-buffered BitBlt & WM_PAINT
         let hdc_screen = GetDC(hwnd);
         let mem_dc = CreateCompatibleDC(hdc_screen);
         let mut bmi: BITMAPINFO = std::mem::zeroed();
         bmi.bmiHeader = BITMAPINFOHEADER {
             biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
             biWidth: width as i32,
-            biHeight: -(height as i32), // Top-down DIB
+            biHeight: -(height as i32),
             biPlanes: 1,
             biBitCount: 32,
             biCompression: BI_RGB,
@@ -659,6 +777,13 @@ fn run_live_desktop_loop(
         );
         let old_bmp = SelectObject(mem_dc, hbitmap);
 
+        let paint_state = Box::new(PaintState {
+            mem_dc,
+            width: width as i32,
+            height: height as i32,
+        });
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, &*paint_state as *const PaintState as isize);
+
         let pixel_bytes = (width * height * 4) as usize;
         let dib_slice = if !dib_bits.is_null() {
             std::slice::from_raw_parts_mut(dib_bits as *mut u8, pixel_bytes)
@@ -666,19 +791,41 @@ fn run_live_desktop_loop(
             &mut []
         };
 
-        let start_time = Instant::now();
-        let mut last_icon_scan = Instant::now() - Duration::from_secs(5);
-        let mut cached_icons: Vec<DesktopIconRect> = Vec::new();
-        let mut last_wp_frame: RgbaImage = static_wp_base.clone();
+        let mut cached_icons = if if_active {
+            query_desktop_icon_rects(
+                target.listview_hwnd,
+                target.parent_hwnd,
+                if_cfg.include_label_area,
+            )
+        } else {
+            Vec::new()
+        };
 
-        let is_animated_wp = video_stream.is_some() || wp_gif.is_some();
+        let mode_msg = match (animated_wp, if_active) {
+            (true, true) => format!(
+                "Đang chạy Video/GIF nền + {} khung Icon ({}×{})",
+                cached_icons.len(),
+                width,
+                height
+            ),
+            (true, false) => format!("Đang chạy Video/GIF nền trực tiếp ({}×{})", width, height),
+            (false, true) => format!("Đã gắn khung cho {} icon Desktop", cached_icons.len()),
+            _ => String::new(),
+        };
+        let _ = init_tx.send(Ok(mode_msg));
+
+        let start_time = Instant::now();
+        let mut last_icon_scan = Instant::now();
+        let mut last_z_check = Instant::now();
+        let mut last_wp_frame: RgbaImage = static_base_wp;
+
         let is_animated_if = if_gif_rendered.is_some();
-        let target_fps = if is_animated_wp {
+        let target_fps = if video_stream.is_some() || wp_gif.is_some() {
             wp_cfg.video_fps.clamp(10, 60)
         } else if is_animated_if {
             24
         } else {
-            6
+            5
         };
         let frame_interval = Duration::from_millis((1000 / target_fps.max(1)) as u64);
 
@@ -698,6 +845,11 @@ fn run_live_desktop_loop(
             }
             if stop_flag.load(Ordering::Relaxed) {
                 break;
+            }
+
+            if last_z_check.elapsed() >= Duration::from_millis(1500) {
+                last_z_check = Instant::now();
+                ensure_z_order(hwnd, &target, width as i32, height as i32, false);
             }
 
             let is_paused_now = wp_cfg.paused
@@ -734,18 +886,14 @@ fn run_live_desktop_loop(
                 }
             }
 
-            // Refresh desktop icon positions smoothly (~6 times/sec)
-            if if_active && last_icon_scan.elapsed() >= Duration::from_millis(180) {
+            if if_active && last_icon_scan.elapsed() >= Duration::from_millis(240) {
                 last_icon_scan = Instant::now();
                 let new_icons = query_desktop_icon_rects(
                     target.listview_hwnd,
+                    target.parent_hwnd,
                     if_cfg.include_label_area,
                 );
-                let changed = new_icons.len() != cached_icons.len()
-                    || new_icons.iter().zip(cached_icons.iter()).any(|(a, b)| {
-                        a.left != b.left || a.top != b.top || a.right != b.right || a.bottom != b.bottom
-                    });
-                if changed {
+                if new_icons != cached_icons {
                     cached_icons = new_icons;
                     dirty = true;
                 }
@@ -756,7 +904,7 @@ fn run_live_desktop_loop(
             }
 
             if dirty && !dib_slice.is_empty() {
-                copy_rgba_to_bgra(&last_wp_frame, dib_slice);
+                copy_opaque_rgba_to_bgra(&last_wp_frame, dib_slice);
 
                 if if_active && !cached_icons.is_empty() {
                     let frame_img_opt: Option<&RgbaImage> = if let Some(ref gif_frames) = if_gif_rendered {
@@ -786,7 +934,7 @@ fn run_live_desktop_loop(
                             let cy = (icon.top + icon.bottom) / 2 + if_cfg.offset_y;
                             let draw_x = cx - fw / 2;
                             let draw_y = cy - fh / 2;
-                            composite_rgba_onto_bgra(
+                            composite_rgba_onto_opaque_bgra(
                                 dib_slice,
                                 width as i32,
                                 height as i32,
@@ -798,6 +946,7 @@ fn run_live_desktop_loop(
                     }
                 }
 
+                // Direct BitBlt + InvalidateRect so both immediate frame and WM_PAINT stay crisp!
                 BitBlt(
                     hdc_screen,
                     0,
@@ -809,6 +958,7 @@ fn run_live_desktop_loop(
                     0,
                     SRCCOPY,
                 );
+                InvalidateRect(hwnd, std::ptr::null(), 0);
             }
 
             let spent = tick_start.elapsed();
@@ -817,6 +967,8 @@ fn run_live_desktop_loop(
             }
         }
 
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+        drop(paint_state);
         SelectObject(mem_dc, old_bmp);
         DeleteObject(hbitmap);
         DeleteDC(mem_dc);

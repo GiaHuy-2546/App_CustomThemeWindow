@@ -19,12 +19,13 @@ use windows_sys::Win32::UI::Shell::{
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, EnumWindows, FindWindowExW,
-    FindWindowW, GetClassNameW, GetWindowRect, IsWindowVisible, PeekMessageW, PostMessageW,
-    RegisterClassW, SendMessageTimeoutW, SetWindowPos, ShowWindow, TranslateMessage,
-    UpdateLayeredWindow, HWND_BROADCAST, HWND_TOPMOST, MSG, PM_REMOVE, SMTO_ABORTIFHUNG,
-    SWP_NOACTIVATE, SWP_SHOWWINDOW, SW_HIDE, SW_SHOWNOACTIVATE, ULW_ALPHA, WM_CLOSE, WM_DESTROY,
-    WM_SETTINGCHANGE, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
-    WS_EX_TRANSPARENT, WS_POPUP,
+    FindWindowW, GetClassNameW, GetWindow, GetWindowRect, IsWindowVisible, PeekMessageW,
+    PostMessageW, RegisterClassW, SendMessageTimeoutW, SetWindowPos, ShowWindow, TranslateMessage,
+    UpdateLayeredWindow, GW_HWNDPREV, HWND_BROADCAST, HWND_TOPMOST, MSG, PM_REMOVE,
+    SMTO_ABORTIFHUNG, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SW_HIDE,
+    SW_SHOWNOACTIVATE, ULW_ALPHA, WM_CLOSE, WM_DESTROY, WM_ERASEBKGND, WM_SETTINGCHANGE,
+    WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT,
+    WS_POPUP,
 };
 
 use crate::image_proc::perf_hud::render_perf_hud_rgba;
@@ -33,7 +34,9 @@ use crate::image_proc::{
     apply_color_adjust, apply_rounded_rect_and_border, fit_image_to_canvas, load_static_image,
     render_gradient_canvas, GifAnimation,
 };
-use crate::theme::{PerfDisplayStyle, PerfPosition, TaskbarAlignment, TaskbarConfig, TaskbarStyleMode};
+use crate::theme::{
+    PerfDisplayStyle, PerfPosition, TaskbarAlignment, TaskbarConfig, TaskbarStyleMode,
+};
 use crate::win32::sys_metrics::SystemMetricsCollector;
 use crate::win32::{is_fullscreen_app_active, to_wide};
 
@@ -174,12 +177,13 @@ unsafe extern "system" fn taskbar_overlay_wnd_proc(
     lparam: LPARAM,
 ) -> LRESULT {
     match msg {
+        WM_ERASEBKGND => 1,
         WM_DESTROY => 0,
         _ => DefWindowProcW(hwnd, msg, wparam, lparam),
     }
 }
 
-/// Update a layered Win32 window with premultiplied BGRA per-pixel alpha from an RgbaImage.
+/// Atomically present premultiplied BGRA pixels to a WS_EX_LAYERED window via UpdateLayeredWindow (zero flicker!).
 unsafe fn present_layered_rgba(hwnd: HWND, x: i32, y: i32, img: &RgbaImage) {
     let w = img.width() as i32;
     let h = img.height() as i32;
@@ -440,14 +444,15 @@ fn run_taskbar_loop(
         None
     };
 
-    let perf_gif_anim = if perf_active && cfg.performance.display_style == PerfDisplayStyle::TextWithCustomGif {
-        cfg.performance
-            .custom_gif_path
-            .as_deref()
-            .and_then(|p| GifAnimation::load(Path::new(p)).ok())
-    } else {
-        None
-    };
+    let perf_gif_anim =
+        if perf_active && cfg.performance.display_style == PerfDisplayStyle::TextWithCustomGif {
+            cfg.performance
+                .custom_gif_path
+                .as_deref()
+                .and_then(|p| GifAnimation::load(Path::new(p)).ok())
+        } else {
+            None
+        };
 
     let mut collector = SystemMetricsCollector::new();
     let mut current_metrics = collector.sample();
@@ -458,7 +463,7 @@ fn run_taskbar_loop(
 
     unsafe {
         let hinst = GetModuleHandleW(std::ptr::null());
-        let cls = to_wide("Win11ThemeStudioTaskbarBg");
+        let cls = to_wide("Win11ThemeStudioTaskbarBgV2");
         let wc = WNDCLASSW {
             style: 0,
             lpfnWndProc: Some(taskbar_overlay_wnd_proc),
@@ -516,7 +521,9 @@ fn run_taskbar_loop(
         }
 
         let mut video_stream: Option<VideoFrameStream> = None;
-        let mut last_rect: (i32, i32, u32, u32) = (0, 0, 0, 0);
+        let mut last_overlay_rect: (i32, i32, u32, u32) = (0, 0, 0, 0);
+        let mut overlay_shown = false;
+        let mut perf_shown = false;
         let mut static_rendered: Option<RgbaImage> = None;
         let start_time = Instant::now();
 
@@ -527,19 +534,21 @@ fn run_taskbar_loop(
                     | PerfDisplayStyle::TextWithAnimatedRunner
                     | PerfDisplayStyle::TextWithCustomGif
             );
-        let bg_animated =
-            style_active && (cfg.style == TaskbarStyleMode::Gif || cfg.style == TaskbarStyleMode::Video);
+        let bg_animated = style_active
+            && (cfg.style == TaskbarStyleMode::Gif || cfg.style == TaskbarStyleMode::Video);
 
         let tick = if bg_animated {
             Duration::from_millis((1000 / cfg.video_fps.clamp(10, 45)) as u64)
         } else if perf_animated {
-            Duration::from_millis(60)
+            Duration::from_millis(90)
         } else {
-            Duration::from_millis(120)
+            Duration::from_millis(200)
         };
 
         let mut msg: MSG = std::mem::zeroed();
-        let mut last_perf_draw = Instant::now() - Duration::from_secs(5);
+        let mut last_accent_apply = Instant::now() - Duration::from_secs(10);
+        let mut last_perf_z_check = Instant::now() - Duration::from_secs(10);
+        let mut force_perf_draw = true;
 
         while !stop_flag.load(Ordering::Relaxed) {
             let loop_start = Instant::now();
@@ -562,12 +571,13 @@ fn run_taskbar_loop(
                 break;
             }
 
-            let taskbars = find_all_taskbars();
             let fullscreen = pause_on_fullscreen && is_fullscreen_app_active();
             let is_paused_now = paused.load(Ordering::Relaxed);
 
-            // 1. Apply native SetWindowCompositionAttribute
-            if style_active {
+            // 1. Gently apply SetWindowCompositionAttribute (ONLY every 2.5s so Explorer NEVER flickers!)
+            if style_active && last_accent_apply.elapsed() >= Duration::from_millis(2500) {
+                last_accent_apply = Instant::now();
+                let taskbars = find_all_taskbars();
                 for &tb in &taskbars {
                     if needs_overlay {
                         set_taskbar_accent(tb, ACCENT_ENABLE_TRANSPARENTGRADIENT, 0x0100_0000);
@@ -601,10 +611,13 @@ fn run_taskbar_loop(
                 && !fullscreen
                 && GetWindowRect(primary_tray, &mut tray_rect) != 0;
 
-            // 2. Update Taskbar Custom Background Overlay (behind Shell_TrayWnd)
+            // 2. Update Taskbar Custom Background Overlay (behind Shell_TrayWnd, zero-flicker state transitions!)
             if !overlay_hwnd.is_null() {
                 if !tray_visible {
-                    ShowWindow(overlay_hwnd, SW_HIDE);
+                    if overlay_shown {
+                        ShowWindow(overlay_hwnd, SW_HIDE);
+                        overlay_shown = false;
+                    }
                 } else {
                     let tray_w = (tray_rect.right - tray_rect.left).max(1);
                     let tray_h = (tray_rect.bottom - tray_rect.top).max(1);
@@ -614,23 +627,25 @@ fn run_taskbar_loop(
                     let draw_x = tray_rect.left + mx;
                     let draw_y = tray_rect.bottom - draw_h as i32 - cfg.margin_bottom as i32;
 
-                    let geom_changed = last_rect != (draw_x, draw_y, draw_w, draw_h);
-                    if geom_changed {
-                        last_rect = (draw_x, draw_y, draw_w, draw_h);
+                    let geom_changed = last_overlay_rect != (draw_x, draw_y, draw_w, draw_h);
+                    if geom_changed || !overlay_shown {
+                        last_overlay_rect = (draw_x, draw_y, draw_w, draw_h);
                         static_rendered = None;
                         video_stream = None;
+                        SetWindowPos(
+                            overlay_hwnd,
+                            primary_tray,
+                            draw_x,
+                            draw_y,
+                            draw_w as i32,
+                            draw_h as i32,
+                            SWP_NOACTIVATE | SWP_SHOWWINDOW,
+                        );
+                        if !overlay_shown {
+                            ShowWindow(overlay_hwnd, SW_SHOWNOACTIVATE);
+                            overlay_shown = true;
+                        }
                     }
-
-                    SetWindowPos(
-                        overlay_hwnd,
-                        primary_tray,
-                        draw_x,
-                        draw_y,
-                        draw_w as i32,
-                        draw_h as i32,
-                        SWP_NOACTIVATE | SWP_SHOWWINDOW,
-                    );
-                    ShowWindow(overlay_hwnd, SW_SHOWNOACTIVATE);
 
                     if cfg.style == TaskbarStyleMode::Video {
                         if video_stream.is_none() {
@@ -687,12 +702,16 @@ fn run_taskbar_loop(
                 }
             }
 
-            // 3. Update Taskbar Performance Monitor HUD (topmost click-through widget inside taskbar)
+            // 3. Update Taskbar Performance Monitor HUD (ZERO FLICKER: atomic UpdateLayeredWindow, no repeated ShowWindow!)
             if !perf_hwnd.is_null() {
                 if !tray_visible {
-                    ShowWindow(perf_hwnd, SW_HIDE);
+                    if perf_shown {
+                        ShowWindow(perf_hwnd, SW_HIDE);
+                        perf_shown = false;
+                    }
                 } else {
-                    let refresh_dur = Duration::from_millis(cfg.performance.refresh_ms.clamp(250, 5000) as u64);
+                    let refresh_dur =
+                        Duration::from_millis(cfg.performance.refresh_ms.clamp(300, 5000) as u64);
                     let mut metrics_updated = false;
                     if last_metrics_time.elapsed() >= refresh_dur {
                         current_metrics = collector.sample();
@@ -700,9 +719,8 @@ fn run_taskbar_loop(
                         metrics_updated = true;
                     }
 
-                    // Speed up animation phase smoothly based on CPU load!
                     let load_factor = if cfg.performance.gif_react_to_load {
-                        0.6 + (current_metrics.cpu_percent / 100.0) * 3.2
+                        0.6 + (current_metrics.cpu_percent / 100.0) * 3.0
                     } else {
                         1.0
                     };
@@ -711,14 +729,13 @@ fn run_taskbar_loop(
                         perf_gif_elapsed_ms += (dt_sec as f64 * 1000.0) * (load_factor as f64);
                     }
 
-                    let should_redraw_perf = metrics_updated
-                        || (perf_animated && !is_paused_now)
-                        || last_perf_draw.elapsed() >= Duration::from_millis(500);
+                    let should_redraw_perf =
+                        force_perf_draw || metrics_updated || (perf_animated && !is_paused_now);
 
                     if should_redraw_perf {
-                        last_perf_draw = Instant::now();
+                        force_perf_draw = false;
                         let tray_h = (tray_rect.bottom - tray_rect.top).max(32) as u32;
-                        let hud_h = tray_h.saturating_sub(10).clamp(26, 44);
+                        let hud_h = tray_h.saturating_sub(14).clamp(28, 44);
                         let gif_frame = perf_gif_anim
                             .as_ref()
                             .map(|a| a.frame_at_ms(perf_gif_elapsed_ms as u64));
@@ -734,7 +751,6 @@ fn run_taskbar_loop(
                             let hh = hud_img.height() as i32;
                             let tray_w = tray_rect.right - tray_rect.left;
 
-                            // Find TrayNotifyWnd so RightNearTray aligns cleanly to the left of the system tray!
                             let notify_left = {
                                 let notify_hwnd = FindWindowExW(
                                     primary_tray,
@@ -755,24 +771,48 @@ fn run_taskbar_loop(
                                 PerfPosition::LeftSide => tray_rect.left + 16,
                                 PerfPosition::CenterLeft => tray_rect.left + (tray_w / 4) - (hw / 2),
                             };
-                            let px = (base_x + cfg.performance.offset_x)
-                                .clamp(tray_rect.left + 4, (tray_rect.right - hw - 4).max(tray_rect.left + 4));
-                            let py = tray_rect.top + ((tray_rect.bottom - tray_rect.top - hh) / 2)
+                            let px = (base_x + cfg.performance.offset_x).clamp(
+                                tray_rect.left + 4,
+                                (tray_rect.right - hw - 4).max(tray_rect.left + 4),
+                            );
+                            let py = tray_rect.top
+                                + ((tray_rect.bottom - tray_rect.top - hh) / 2)
                                 + cfg.performance.offset_y;
 
-                            SetWindowPos(
-                                perf_hwnd,
-                                HWND_TOPMOST,
-                                px,
-                                py,
-                                hw,
-                                hh,
-                                SWP_NOACTIVATE | SWP_SHOWWINDOW,
-                            );
-                            ShowWindow(perf_hwnd, SW_SHOWNOACTIVATE);
+                            // Atomic UpdateLayeredWindow updates position + size + pixels in ONE DWM commit (no flicker!)
                             present_layered_rgba(perf_hwnd, px, py, &hud_img);
-                        } else {
+
+                            if !perf_shown {
+                                ShowWindow(perf_hwnd, SW_SHOWNOACTIVATE);
+                                SetWindowPos(
+                                    perf_hwnd,
+                                    HWND_TOPMOST,
+                                    0,
+                                    0,
+                                    0,
+                                    0,
+                                    SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE,
+                                );
+                                perf_shown = true;
+                                last_perf_z_check = Instant::now();
+                            } else if last_perf_z_check.elapsed() >= Duration::from_millis(600) {
+                                last_perf_z_check = Instant::now();
+                                // Only nudge Z-order if another window actually rose above perf_hwnd!
+                                if !GetWindow(perf_hwnd, GW_HWNDPREV).is_null() {
+                                    SetWindowPos(
+                                        perf_hwnd,
+                                        HWND_TOPMOST,
+                                        0,
+                                        0,
+                                        0,
+                                        0,
+                                        SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE,
+                                    );
+                                }
+                            }
+                        } else if perf_shown {
                             ShowWindow(perf_hwnd, SW_HIDE);
+                            perf_shown = false;
                         }
                     }
                 }

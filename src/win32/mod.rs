@@ -16,6 +16,9 @@ use windows_sys::Win32::Foundation::{HWND, RECT};
 use windows_sys::Win32::Graphics::Gdi::{
     GetMonitorInfoW, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTOPRIMARY,
 };
+use windows_sys::Win32::UI::HiDpi::{
+    SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
+};
 use windows_sys::Win32::UI::Shell::ShellExecuteW;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     GetClassNameW, GetForegroundWindow, GetSystemMetrics, GetWindowRect, IsWindowVisible,
@@ -26,8 +29,41 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 
 use crate::theme::{AppSettings, ThemeProfile};
 
+pub fn enable_per_monitor_dpi_awareness() {
+    unsafe {
+        let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    }
+}
+
 pub fn to_wide(s: &str) -> Vec<u16> {
     OsStr::new(s).encode_wide().chain(std::iter::once(0)).collect()
+}
+
+/// Backup the user's original Windows wallpaper path (once) so Restore Defaults brings it back cleanly.
+pub fn backup_original_wallpaper_if_needed(cache_dir: &Path) {
+    let backup_file = cache_dir.join("original_wallpaper.txt");
+    if backup_file.is_file() {
+        return;
+    }
+    if let Some(cur) = get_current_windows_wallpaper_path() {
+        // Avoid backing up our own generated cache wallpaper
+        let cur_str = cur.to_string_lossy().to_string();
+        if !cur_str.to_lowercase().contains("active_wallpaper.png") {
+            let _ = std::fs::create_dir_all(cache_dir);
+            let _ = std::fs::write(&backup_file, cur_str);
+        }
+    }
+}
+
+/// Restore the backed-up original Windows wallpaper if present.
+pub fn restore_original_windows_wallpaper(cache_dir: &Path) {
+    let backup_file = cache_dir.join("original_wallpaper.txt");
+    if let Ok(orig) = std::fs::read_to_string(&backup_file) {
+        let p = PathBuf::from(orig.trim());
+        if p.is_file() {
+            let _ = set_native_windows_wallpaper(&p);
+        }
+    }
 }
 
 pub fn get_virtual_screen_rect() -> (i32, i32, i32, i32) {
@@ -310,10 +346,10 @@ impl ThemeRuntime {
         if let Ok(mut tb) = self.taskbar.lock() {
             tb.stop_and_restore();
         }
+        restore_original_windows_wallpaper(&self.cache_dir);
         if include_shortcut_arrow {
             let _ = shortcut_arrow::restore_default_shortcut_arrow();
         }
-        let _ = &self.cache_dir;
         Ok(())
     }
 
