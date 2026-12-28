@@ -21,17 +21,17 @@ Name: "desktopicon"; Description: "Tao bieu tuong tren man hinh Desktop"; GroupD
 Name: "autostart"; Description: "Tu dong khoi chay cung Windows 11"; GroupDescription: "Tuy chon bo sung:"
 
 [Files]
-Source: "..\target\release\win11-theme-studio.exe"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\target\release\Win11ThemeStudio.exe"; DestDir: "{app}"; Flags: ignoreversion
 
 [Icons]
-Name: "{group}\Win11 Theme Studio"; Filename: "{app}\win11-theme-studio.exe"
-Name: "{autodesktop}\Win11 Theme Studio"; Filename: "{app}\win11-theme-studio.exe"; Tasks: desktopicon
+Name: "{group}\Win11 Theme Studio"; Filename: "{app}\Win11ThemeStudio.exe"
+Name: "{autodesktop}\Win11 Theme Studio"; Filename: "{app}\Win11ThemeStudio.exe"; Tasks: desktopicon
 
 [Registry]
-Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: string; ValueName: "Win11ThemeStudio"; ValueData: """{app}\win11-theme-studio.exe"" --daemon"; Flags: uninsdeletevalue; Tasks: autostart
+Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: string; ValueName: "Win11ThemeStudio"; ValueData: """{app}\Win11ThemeStudio.exe"" --daemon"; Flags: uninsdeletevalue; Tasks: autostart
 
 [Run]
-Filename: "{app}\win11-theme-studio.exe"; Description: "Khoi chay Win11 Theme Studio ngay"; Flags: nowait postinstall skipifsilent
+Filename: "{app}\Win11ThemeStudio.exe"; Description: "Khoi chay Win11 Theme Studio ngay"; Flags: nowait postinstall skipifsilent
 
 [UninstallRun]
-Filename: "{app}\win11-theme-studio.exe"; Parameters: "--restore-defaults"; Flags: runhidden
+Filename: "{app}\Win11ThemeStudio.exe"; Parameters: "--restore-defaults"; Flags: runhidden

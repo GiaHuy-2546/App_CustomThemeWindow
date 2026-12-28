@@ -3,7 +3,7 @@ $ErrorActionPreference = "Stop"
 
 $scriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
 $rootDir = Split-Path -Parent $scriptDir
-$exePath = Join-Path $rootDir "target\release\win11-theme-studio.exe"
+$exePath = Join-Path $rootDir "target\release\Win11ThemeStudio.exe"
 
 if (-not (Test-Path $exePath)) {
     Write-Host "Chua tim thay file release. Dang bien dich (cargo build --release)..." -ForegroundColor Cyan

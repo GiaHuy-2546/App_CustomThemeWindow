@@ -6,7 +6,7 @@ description = "Windows 11 Desktop, Taskbar, and Icon Frame Theme Customizer writ
 authors = ["Win11 Theme Studio"]
 
 [[bin]]
-name = "win11-theme-studio"
+name = "Win11ThemeStudio"
 path = "src/main.rs"
 
 [dependencies]

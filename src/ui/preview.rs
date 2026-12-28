@@ -684,16 +684,32 @@ pub fn draw_taskbar_perf_preview(
     cache: &mut MediaPreviewCache,
     cfg: &TaskbarPerfConfig,
 ) {
+    let dark = ui.visuals().dark_mode;
     let w = ui.available_width().max(320.0);
-    let h = 58.0;
+    let h = 60.0;
     let (rect, _) = ui.allocate_exact_size(Vec2::new(w, h), Sense::hover());
     let painter = ui.painter_at(rect);
 
-    painter.rect_filled(rect, Rounding::same(8.0), Color32::from_rgb(18, 24, 38));
+    painter.rect_filled(
+        rect,
+        Rounding::same(8.0),
+        if dark {
+            Color32::from_rgb(26, 30, 38)
+        } else {
+            Color32::from_rgb(232, 238, 246)
+        },
+    );
     painter.rect_stroke(
         rect,
         Rounding::same(8.0),
-        Stroke::new(1.0_f32, Color32::from_rgb(56, 72, 108)),
+        Stroke::new(
+            1.0_f32,
+            if dark {
+                Color32::from_rgb(56, 64, 78)
+            } else {
+                Color32::from_rgb(206, 214, 226)
+            },
+        ),
     );
 
     if let Some((tid, sz)) = cache.update_perf_hud_texture(ui.ctx(), cfg) {
@@ -710,9 +726,13 @@ pub fn draw_taskbar_perf_preview(
         painter.text(
             rect.center(),
             egui::Align2::CENTER_CENTER,
-            "Hãy bật ít nhất 1 chỉ số hiệu năng (CPU / RAM / Disk / Network / Battery)",
+            "Hãy chọn ít nhất 1 chỉ số hiệu năng (CPU / RAM / Disk / Mạng / Pin)",
             egui::FontId::proportional(12.5),
-            Color32::from_rgb(155, 168, 192),
+            if dark {
+                Color32::from_rgb(162, 172, 188)
+            } else {
+                Color32::from_rgb(98, 108, 124)
+            },
         );
     }
 }
@@ -721,17 +741,18 @@ pub fn draw_taskbar_perf_preview(
 pub fn ui_color_adjust(ui: &mut Ui, id_salt: &str, adj: &mut ColorAdjust) {
     ui.push_id(id_salt, |ui| {
         ui.horizontal(|ui| {
-            ui.strong("🎨 Điều chỉnh màu sắc & ánh sáng");
+            ui.strong("Điều chỉnh màu sắc & ánh sáng");
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if ui.small_button("Đặt lại").clicked() {
                     *adj = ColorAdjust::default();
                 }
             });
         });
+        ui.add_space(4.0);
 
         egui::Grid::new(format!("grid_adj_{}", id_salt))
             .num_columns(2)
-            .spacing([12.0, 6.0])
+            .spacing([14.0, 8.0])
             .show(ui, |ui| {
                 ui.label("Độ sáng (Brightness):");
                 ui.add(egui::Slider::new(&mut adj.brightness, -0.6..=0.6).fixed_decimals(2));
@@ -745,7 +766,7 @@ pub fn ui_color_adjust(ui: &mut Ui, id_salt: &str, adj: &mut ColorAdjust) {
                 ui.add(egui::Slider::new(&mut adj.saturation, -1.0..=1.0).fixed_decimals(2));
                 ui.end_row();
 
-                ui.label("Xoay tông màu (Hue):");
+                ui.label("Tông màu (Hue):");
                 ui.add(egui::Slider::new(&mut adj.hue_shift, -180.0..=180.0).suffix("°"));
                 ui.end_row();
 
@@ -762,7 +783,7 @@ pub fn ui_color_adjust(ui: &mut Ui, id_salt: &str, adj: &mut ColorAdjust) {
                     }
                     ui.add(
                         egui::Slider::new(&mut adj.tint_strength, 0.0..=1.0)
-                            .text("Cường độ")
+                            .text("Mức độ")
                             .fixed_decimals(2),
                     );
                 });

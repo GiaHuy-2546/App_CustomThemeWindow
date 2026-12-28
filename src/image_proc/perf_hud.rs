@@ -254,6 +254,7 @@ fn draw_animated_runner(
 struct MetricItem {
     text: String,
     percent: Option<f32>,
+    warn_when_low: bool,
 }
 
 /// Render the complete Taskbar Performance HUD into a transparent RGBA image ready for
@@ -274,6 +275,7 @@ pub fn render_perf_hud_rgba(
         items.push(MetricItem {
             text: format!("CPU {:>2.0}%", metrics.cpu_percent),
             percent: Some(metrics.cpu_percent),
+            warn_when_low: false,
         });
     }
     if cfg.show_memory {
@@ -288,12 +290,14 @@ pub fn render_perf_hud_rgba(
         items.push(MetricItem {
             text: txt,
             percent: Some(metrics.memory_percent),
+            warn_when_low: false,
         });
     }
     if cfg.show_disk {
         items.push(MetricItem {
             text: format!("DISK {:>2.0}%", metrics.disk_used_percent),
             percent: Some(metrics.disk_used_percent),
+            warn_when_low: false,
         });
     }
     if cfg.show_network {
@@ -304,6 +308,7 @@ pub fn render_perf_hud_rgba(
                 format_speed_short(metrics.net_up_kbps)
             ),
             percent: None,
+            warn_when_low: false,
         });
     }
     if cfg.show_battery {
@@ -312,6 +317,7 @@ pub fn render_perf_hud_rgba(
             items.push(MetricItem {
                 text: format!("BAT {}%{}", pct, suffix),
                 percent: Some(pct as f32),
+                warn_when_low: true,
             });
         }
     }
@@ -445,7 +451,8 @@ pub fn render_perf_hud_rgba(
         };
 
         let txt_col = if let Some(pct) = it.percent {
-            if pct >= 88.0 {
+            let is_warn = if it.warn_when_low { pct <= 20.0 } else { pct >= 88.0 };
+            if is_warn {
                 cfg.warning_color
             } else {
                 cfg.text_color
@@ -454,19 +461,22 @@ pub fn render_perf_hud_rgba(
             cfg.text_color
         };
 
-        // Subtle text shadow for high readability on transparent/image taskbars
-        draw_text_rgba(&mut img, &it.text, cur_x as f32 + 1.0, text_y + 1.0, font_px, [0, 0, 0, 150]);
+        // Subtle text shadow only when text is light-colored (dark backgrounds)
+        let text_is_light = (txt_col[0] as u16 + txt_col[1] as u16 + txt_col[2] as u16) > 400;
+        if text_is_light {
+            draw_text_rgba(&mut img, &it.text, cur_x as f32 + 1.0, text_y + 1.0, font_px, [0, 0, 0, 120]);
+        }
         draw_text_rgba(&mut img, &it.text, cur_x as f32, text_y, font_px, txt_col);
 
         if let Some(pct) = it.percent {
             if show_bars {
                 let bar_y = (h as i32 - 6).max(text_y as i32 + font_px as i32);
                 let bar_h = 3;
-                // Track
-                fill_rounded_bar(&mut img, cur_x, bar_y, tw, bar_h, [255, 255, 255, 45]);
-                // Filled portion
+                let track_col = if text_is_light { [255, 255, 255, 45] } else { [30, 40, 56, 36] };
+                fill_rounded_bar(&mut img, cur_x, bar_y, tw, bar_h, track_col);
                 let fill_w = ((tw as f32) * (pct.clamp(0.0, 100.0) / 100.0)).round() as i32;
-                let fill_col = metric_bar_color(pct, cfg.accent_color, cfg.warning_color);
+                let effective_warn_pct = if it.warn_when_low { 100.0 - pct } else { pct };
+                let fill_col = metric_bar_color(effective_warn_pct, cfg.accent_color, cfg.warning_color);
                 fill_rounded_bar(&mut img, cur_x, bar_y, fill_w.max(2), bar_h, fill_col);
             }
         }

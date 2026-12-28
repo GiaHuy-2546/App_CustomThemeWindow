@@ -775,14 +775,14 @@ pub fn ensure_app_icon_ico(out_path: &Path) -> Result<(), String> {
     let mut img = render_gradient_canvas(
         sz,
         sz,
-        [24, 92, 245, 255],
-        [152, 54, 240, 255],
+        [36, 98, 198, 255],
+        [58, 124, 212, 255],
         true,
         135.0,
     );
-    apply_rounded_rect_and_border(&mut img, 56.0, true, [190, 225, 255, 220], 6.0);
+    apply_rounded_rect_and_border(&mut img, 56.0, true, [220, 234, 250, 220], 5.0);
 
-    // Draw stylized 4-pane Win11 window + glowing brush accent
+    // Draw clean 4-pane Win11 window emblem in calm whites/soft blues
     let panes = [
         (56u32, 56u32, 118u32, 118u32),
         (134, 56, 198, 118),
@@ -790,10 +790,10 @@ pub fn ensure_app_icon_ico(out_path: &Path) -> Result<(), String> {
         (134, 134, 198, 198),
     ];
     let colors = [
-        Rgba([255, 255, 255, 235]),
-        Rgba([165, 228, 255, 235]),
-        Rgba([180, 210, 255, 220]),
-        Rgba([255, 195, 240, 235]),
+        Rgba([255, 255, 255, 240]),
+        Rgba([228, 240, 255, 235]),
+        Rgba([228, 240, 255, 225]),
+        Rgba([255, 255, 255, 240]),
     ];
     for (idx, &(x0, y0, x1, y1)) in panes.iter().enumerate() {
         let w = (x1 - x0) as f32;

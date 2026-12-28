@@ -1,8 +1,9 @@
-use egui::{Color32, RichText, Ui};
+use egui::{Color32, RichText, Rounding, Stroke, Ui};
 
 use crate::theme::manager::ThemeManager;
 use crate::theme::ThemeProfile;
 use crate::ui::preview::{draw_desktop_preview, MediaPreviewCache};
+use crate::ui::{accent_blue, card_frame, subtle_text};
 
 pub enum ThemeTabAction {
     None,
@@ -26,192 +27,229 @@ pub fn show_theme_tab(
     cache: &mut MediaPreviewCache,
 ) -> ThemeTabAction {
     let mut action = ThemeTabAction::None;
+    let dark = ui.visuals().dark_mode;
+    let primary = accent_blue(dark);
 
-    ui.heading("🎨 Quản lý Theme Windows 11");
-    ui.label("Tạo theme mới, lưu chỉnh sửa, nhân bản, nhập/xuất file theme (.json) và chuyển đổi nhanh giữa các bộ giao diện.");
-    ui.add_space(6.0);
+    ui.label(RichText::new("Thư viện Theme").size(22.0).strong());
+    ui.label(
+        RichText::new("Tạo mới, lưu và chuyển đổi nhanh giữa các bộ giao diện Windows 11 của bạn.")
+            .color(subtle_text(dark)),
+    );
+    ui.add_space(14.0);
 
-    // Current Theme Editor & Preview Card
-    egui::Frame::group(ui.style())
-        .inner_margin(10.0)
-        .show(ui, |ui| {
-            ui.columns(2, |cols| {
-                cols[0].vertical(|ui| {
-                    ui.horizontal(|ui| {
-                        ui.strong("✏ Đang chỉnh sửa:");
-                        if has_unsaved {
-                            ui.label(
-                                RichText::new("● Chưa lưu")
-                                    .color(Color32::from_rgb(255, 196, 86))
-                                    .small(),
-                            );
-                        } else {
-                            ui.label(
-                                RichText::new("✓ Đã lưu")
-                                    .color(Color32::from_rgb(110, 232, 160))
-                                    .small(),
-                            );
-                        }
-                    });
-                    ui.add_space(4.0);
-                    ui.horizontal(|ui| {
-                        ui.label("Tên theme:");
-                        ui.text_edit_singleline(&mut draft.name);
-                    });
-                    ui.horizontal(|ui| {
-                        ui.label("Mô tả:      ");
-                        ui.text_edit_singleline(&mut draft.description);
-                    });
-                    ui.add_space(6.0);
-                    ui.horizontal_wrapped(|ui| {
-                        if ui.button("💾 Lưu thay đổi").clicked() {
-                            action = ThemeTabAction::SaveCurrent;
-                        }
-                        if ui.button("📑 Lưu thành bản sao").clicked() {
-                            action = ThemeTabAction::DuplicateCurrent;
-                        }
-                        if ui.button("📤 Xuất file Theme").clicked() {
-                            action = ThemeTabAction::ExportCurrent;
-                        }
-                        if ui.button("✨ Áp dụng ngay").clicked() {
-                            action = ThemeTabAction::ApplyTheme(draft.clone());
-                        }
-                    });
+    // Current Theme Card with Spacious Live Preview
+    card_frame(ui).show(ui, |ui| {
+        ui.columns(2, |cols| {
+            cols[0].vertical(|ui| {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("Giao diện đang chỉnh sửa").size(15.5).strong());
+                    if has_unsaved {
+                        ui.label(
+                            RichText::new("• Chưa lưu")
+                                .color(Color32::from_rgb(198, 128, 32))
+                                .size(12.0),
+                        );
+                    } else {
+                        ui.label(
+                            RichText::new("• Đã lưu")
+                                .color(if dark {
+                                    Color32::from_rgb(104, 198, 146)
+                                } else {
+                                    Color32::from_rgb(26, 130, 74)
+                                })
+                                .size(12.0),
+                        );
+                    }
                 });
+                ui.add_space(10.0);
 
-                cols[1].vertical(|ui| {
-                    draw_desktop_preview(
-                        ui,
-                        cache,
-                        draft,
-                        manager.settings.ffmpeg_path.as_deref(),
-                        360.0,
-                    );
+                ui.label(RichText::new("Tên giao diện").size(12.5).color(subtle_text(dark)));
+                ui.add(egui::TextEdit::singleline(&mut draft.name).desired_width(f32::INFINITY));
+                ui.add_space(6.0);
+
+                ui.label(RichText::new("Mô tả ngắn").size(12.5).color(subtle_text(dark)));
+                ui.add(
+                    egui::TextEdit::singleline(&mut draft.description).desired_width(f32::INFINITY),
+                );
+                ui.add_space(12.0);
+
+                ui.horizontal_wrapped(|ui| {
+                    if ui
+                        .add(
+                            egui::Button::new(
+                                RichText::new("Áp dụng ngay").strong().color(Color32::WHITE),
+                            )
+                            .fill(primary)
+                            .stroke(Stroke::NONE)
+                            .rounding(Rounding::same(7.0)),
+                        )
+                        .clicked()
+                    {
+                        action = ThemeTabAction::ApplyTheme(draft.clone());
+                    }
+                    if ui.button("Lưu lại").clicked() {
+                        action = ThemeTabAction::SaveCurrent;
+                    }
+                    if ui.button("Nhân bản").clicked() {
+                        action = ThemeTabAction::DuplicateCurrent;
+                    }
+                    if ui.button("Xuất file").clicked() {
+                        action = ThemeTabAction::ExportCurrent;
+                    }
                 });
             });
-        });
 
-    ui.add_space(10.0);
+            cols[1].vertical(|ui| {
+                draw_desktop_preview(
+                    ui,
+                    cache,
+                    draft,
+                    manager.settings.ffmpeg_path.as_deref(),
+                    370.0,
+                );
+            });
+        });
+    });
+
+    ui.add_space(14.0);
 
     // Create New Theme / Import Bar
-    egui::Frame::group(ui.style())
-        .inner_margin(10.0)
-        .show(ui, |ui| {
-            ui.strong("➕ Tạo Theme mới hoặc Nhập từ máy");
-            ui.add_space(4.0);
-            ui.horizontal(|ui| {
-                ui.label("Tên mới:");
-                ui.add(
-                    egui::TextEdit::singleline(new_name)
-                        .hint_text("VD: Cyber Tokyo 2077")
-                        .desired_width(180.0),
-                );
-                ui.label("Mô tả:");
-                ui.add(
-                    egui::TextEdit::singleline(new_desc)
-                        .hint_text("Mô tả ngắn...")
-                        .desired_width(200.0),
-                );
-                if ui.button("➕ Tạo mới").clicked() {
-                    action = ThemeTabAction::CreateNew {
-                        name: new_name.clone(),
-                        description: new_desc.clone(),
-                    };
-                }
-                if ui.button("📥 Nhập file (.json)").clicked() {
-                    action = ThemeTabAction::ImportTheme;
-                }
-            });
+    card_frame(ui).show(ui, |ui| {
+        ui.label(RichText::new("Tạo Theme mới hoặc Nhập từ máy").size(15.0).strong());
+        ui.add_space(8.0);
+        ui.horizontal_wrapped(|ui| {
+            ui.add(
+                egui::TextEdit::singleline(new_name)
+                    .hint_text("Tên theme mới (VD: Tối Giản 2026)")
+                    .desired_width(210.0),
+            );
+            ui.add(
+                egui::TextEdit::singleline(new_desc)
+                    .hint_text("Mô tả ngắn (tùy chọn)")
+                    .desired_width(220.0),
+            );
+            if ui.button("Tạo mới").clicked() {
+                action = ThemeTabAction::CreateNew {
+                    name: new_name.clone(),
+                    description: new_desc.clone(),
+                };
+            }
+            if ui.button("Nhập file (.json)").clicked() {
+                action = ThemeTabAction::ImportTheme;
+            }
         });
+    });
 
-    ui.add_space(10.0);
+    ui.add_space(16.0);
 
-    // Saved Theme Library Grid
-    ui.strong(format!("📚 Thư viện Theme đã lưu ({})", manager.themes.len()));
-    ui.add_space(4.0);
+    // Saved Theme Library List
+    ui.label(
+        RichText::new(format!("Danh sách Theme đã lưu ({})", manager.themes.len()))
+            .size(15.5)
+            .strong(),
+    );
+    ui.add_space(8.0);
 
     let active_id = manager.settings.active_theme_id.as_deref();
     for theme in &manager.themes {
         let is_selected = theme.id == draft.id;
         let is_active = active_id == Some(theme.id.as_str());
 
-        let frame_stroke = if is_selected {
-            egui::Stroke::new(1.5_f32, Color32::from_rgb(92, 168, 255))
+        let fill = if is_selected {
+            if dark {
+                Color32::from_rgb(42, 50, 64)
+            } else {
+                Color32::from_rgb(240, 246, 254)
+            }
+        } else if dark {
+            Color32::from_rgb(35, 40, 49)
         } else {
-            egui::Stroke::new(1.0_f32, Color32::from_rgb(50, 58, 78))
+            Color32::WHITE
+        };
+
+        let stroke = if is_selected {
+            Stroke::new(1.5_f32, primary)
+        } else {
+            Stroke::new(
+                1.0_f32,
+                if dark {
+                    Color32::from_rgb(54, 61, 74)
+                } else {
+                    Color32::from_rgb(225, 230, 238)
+                },
+            )
         };
 
         egui::Frame::none()
-            .fill(if is_selected {
-                Color32::from_rgb(30, 40, 62)
-            } else {
-                Color32::from_rgb(24, 28, 38)
-            })
-            .stroke(frame_stroke)
-            .rounding(egui::Rounding::same(8.0))
-            .inner_margin(10.0)
+            .fill(fill)
+            .stroke(stroke)
+            .rounding(Rounding::same(10.0))
+            .inner_margin(14.0)
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
-                    // Color swatch preview
+                    // Clean soft color swatch
                     let (swatch_rect, _) =
-                        ui.allocate_exact_size(egui::vec2(40.0, 40.0), egui::Sense::hover());
+                        ui.allocate_exact_size(egui::vec2(44.0, 44.0), egui::Sense::hover());
                     let c1 = theme.wallpaper.solid_color;
                     let c2 = theme.taskbar.primary_color;
                     ui.painter().rect_filled(
                         swatch_rect,
-                        egui::Rounding::same(8.0),
+                        Rounding::same(8.0),
                         Color32::from_rgb(c1[0], c1[1], c1[2]),
                     );
                     let bottom_bar = egui::Rect::from_min_max(
-                        egui::pos2(swatch_rect.left() + 3.0, swatch_rect.bottom() - 10.0),
-                        egui::pos2(swatch_rect.right() - 3.0, swatch_rect.bottom() - 3.0),
+                        egui::pos2(swatch_rect.left() + 4.0, swatch_rect.bottom() - 11.0),
+                        egui::pos2(swatch_rect.right() - 4.0, swatch_rect.bottom() - 4.0),
                     );
                     ui.painter().rect_filled(
                         bottom_bar,
-                        egui::Rounding::same(3.0),
+                        Rounding::same(3.0),
                         Color32::from_rgb(c2[0], c2[1], c2[2]),
                     );
+                    ui.painter().rect_stroke(
+                        swatch_rect,
+                        Rounding::same(8.0),
+                        Stroke::new(1.0_f32, Color32::from_black_alpha(30)),
+                    );
 
+                    ui.add_space(6.0);
                     ui.vertical(|ui| {
                         ui.horizontal(|ui| {
-                            ui.strong(&theme.name);
+                            ui.label(RichText::new(&theme.name).size(14.5).strong());
                             if is_active {
                                 ui.label(
-                                    RichText::new("● ĐANG DÙNG")
-                                        .color(Color32::from_rgb(100, 232, 160))
-                                        .small()
-                                        .strong(),
+                                    RichText::new("Đang dùng")
+                                        .size(11.5)
+                                        .strong()
+                                        .color(if dark {
+                                            Color32::from_rgb(104, 198, 146)
+                                        } else {
+                                            Color32::from_rgb(26, 130, 74)
+                                        }),
                                 );
                             }
                         });
-                        ui.label(RichText::new(&theme.description).small().weak());
                         ui.label(
-                            RichText::new(format!(
-                                "Nền: {}  |  Taskbar: {}  |  Khung Icon: {}  |  Mũi tên: {}",
-                                theme.wallpaper.source.label(),
-                                theme.taskbar.style.label(),
-                                theme.icon_frame.source.label(),
-                                theme.shortcut_arrow.mode.label(),
-                            ))
-                            .small()
-                            .color(Color32::from_rgb(155, 175, 210)),
+                            RichText::new(&theme.description)
+                                .size(12.5)
+                                .color(subtle_text(dark)),
                         );
                     });
 
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if manager.themes.len() > 1 && ui.button("🗑 Xóa").clicked() {
+                        if manager.themes.len() > 1 && ui.button("Xóa").clicked() {
                             action = ThemeTabAction::DeleteTheme(theme.id.clone());
                         }
-                        if ui.button("✨ Áp dụng").clicked() {
+                        if ui.button("Áp dụng").clicked() {
                             action = ThemeTabAction::ApplyTheme(theme.clone());
                         }
-                        if ui.button("✏ Sửa").clicked() {
+                        if ui.button("Chỉnh sửa").clicked() {
                             action = ThemeTabAction::SelectTheme(theme.id.clone());
                         }
                     });
                 });
             });
-        ui.add_space(6.0);
+        ui.add_space(8.0);
     }
 
     action

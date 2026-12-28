@@ -22,7 +22,16 @@ pub fn get_install_dir() -> PathBuf {
 }
 
 pub fn get_installed_exe_path() -> PathBuf {
-    get_install_dir().join("win11-theme-studio.exe")
+    get_install_dir().join("Win11ThemeStudio.exe")
+}
+
+pub fn is_running_from_install_dir() -> bool {
+    let cur = std::env::current_exe().ok().and_then(|p| fs::canonicalize(p).ok());
+    let target = fs::canonicalize(get_installed_exe_path()).ok();
+    match (cur, target) {
+        (Some(a), Some(b)) => a == b,
+        _ => false,
+    }
 }
 
 pub fn is_installed() -> bool {
@@ -168,9 +177,21 @@ pub fn install_app(create_desktop_icon: bool, enable_autostart: bool) -> Result<
     }
 
     Ok(format!(
-        "Đã cài đặt thành công vào {}\nỨng dụng đã xuất hiện trong Start Menu và Windows Settings > Apps.",
+        "Đã cài đặt thành công vào {}\nBạn có thể mở từ Start Menu, Desktop hoặc gỡ bất cứ lúc nào trong Windows Settings > Apps.",
         install_dir.display()
     ))
+}
+
+/// Launch the installed copy of Win11ThemeStudio.exe so user transitions smoothly out of Downloads.
+pub fn launch_installed_app() -> Result<(), String> {
+    let target = get_installed_exe_path();
+    if !target.is_file() {
+        return Err("Chưa tìm thấy bản đã cài đặt.".to_string());
+    }
+    Command::new(target)
+        .spawn()
+        .map_err(|e| format!("Không thể mở ứng dụng đã cài: {}", e))?;
+    Ok(())
 }
 
 /// Cleanly uninstall Win11 Theme Studio, restore Windows 11 defaults, remove registry entries, shortcuts, and app files.
